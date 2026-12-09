@@ -104,7 +104,7 @@
       // Delivery: the same quality label as the Quality chip.
       const Q = window.Sofa.QUALITY || [];
       const qLabel = p.quality === 'direct' ? 'Original' : (Q.find(q => q.id === p.quality) || {}).short || p.quality;
-      set('Delivery', !p.mode ? 'starting' : p.mode === 'direct' ? 'Direct Play' : `Converted · ${qLabel} · subtitles ${p.subMode || 'none'}`);
+      set('Delivery', !p.mode ? 'starting' : p.mode === 'direct' ? 'Direct Play' : `Converted · ${qLabel} · subtitles ${p.subMode || 'none'}${p.convertReason ? ` · why: ${p.convertReason}` : ''}`);
 
       const srv = p.plex.server;
       const conn = !srv ? 'no server' : srv.relay ? 'Plex relay' : srv.local ? 'local network' : 'direct internet';

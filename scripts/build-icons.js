@@ -8,7 +8,7 @@ const NAMES = [
   'play', 'pause', 'rotate-ccw', 'rotate-cw', 'skip-forward', 'volume-2', 'volume-x', 'gauge', 'captions',
   'list-video', 'picture-in-picture-2', 'maximize', 'minimize', 'arrow-left', 'arrow-right', 'check', 'circle', 'info',
   'server', 'lock', 'shield', 'plus', 'grid-2x2', 'columns-2', 'panels-top-left', 'x', 'chevron-down', 'users',
-  'user', 'list', 'log-out', 'folder'
+  'user', 'list', 'log-out', 'folder', 'list-ordered'
 ];
 
 const dir = path.join(__dirname, '..', 'node_modules', 'lucide-static', 'icons');

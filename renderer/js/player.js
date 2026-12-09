@@ -17,6 +17,8 @@
   // On a TV, LG's player can draw a file's embedded text subtitles itself (luna://com.webos.media),
   // so those files play directly instead of being converted with the subtitles burned in.
   const NATIVE_SUBS = !!(sofa.tv && sofa.luna);
+  // The same player also switches between a file's sound tracks, so a non-default track plays directly too.
+  const NATIVE_AUDIO = NATIVE_SUBS;
   // LG's subtitle colours, by its index; sizes are 0 (small), 1 (default) and up.
   const LG_COLORS = { yellow: 0, red: 1, white: 2, green: 3, blue: 4, gray: 5 };
   function lgColor(hex) {
@@ -31,11 +33,12 @@
   }
   const lgSize = (pct) => pct < 100 ? 0 : pct <= 120 ? 1 : pct <= 160 ? 2 : 3;
 
-  const DIRECT_CONTAINERS = ['mp4', 'm4v', 'mov', 'webm', 'mkv'];
+  // A TV's own player also plays MPEG-TS recordings.
+  const DIRECT_CONTAINERS = ['mp4', 'm4v', 'mov', 'webm', 'mkv'].concat(sofa.tv ? ['mpegts', 'ts', 'm2ts'] : []);
   const DIRECT_AUDIO = ['aac', 'mp3', 'opus', 'vorbis', 'flac'];
   // TVs (webOS) decode more audio than Chromium; ask the browser. On the desktop these all answer "".
   const probe = document.createElement('video');
-  const canAudio = { ac3: 'audio/mp4; codecs="ac-3"', eac3: 'audio/mp4; codecs="ec-3"', dts: 'audio/mp4; codecs="dtsc"', dca: 'audio/mp4; codecs="dtsc"' };
+  const canAudio = { ac3: 'audio/mp4; codecs="ac-3"', eac3: 'audio/mp4; codecs="ec-3"', dts: 'audio/mp4; codecs="dtsc"', dca: 'audio/mp4; codecs="dtsc"', truehd: 'audio/mp4; codecs="mlpa"' };
   for (const [codec, type] of Object.entries(canAudio)) if (probe.canPlayType(type)) DIRECT_AUDIO.push(codec);
   // Sound that the desktop app converts itself (local-audio.js), so the server sends only the original file.
   const LOCAL_AUDIO = ['eac3'];
@@ -100,16 +103,13 @@
       this.seekFill = h('div.seek-fill');
       this.seekBuf = h('div.seek-buf');
       this.seekThumb = h('div.seek-thumb');
-      this.seekHover = h('div.seek-hover');
+      // Time, chapter name and (when the server made them) a preview picture of the spot.
+      this.seekHover = this.previewBox();
       this.markersEl = h('div.seek-markers');
       this.seek = h('div.seek', {
         onclick: (e) => this.seekTo(this.posFromEvent(e)),
         onfocus: () => this.updateUi(),
-        onmousemove: (e) => {
-          const t = this.posFromEvent(e);
-          this.seekHover.textContent = fmtTime(t);
-          this.seekHover.style.left = `${(t / this.duration) * 100}%`;
-        }
+        onmousemove: (e) => this.showPreview(this.seekHover, this.posFromEvent(e))
       }, this.seekBuf, this.markersEl, this.seekFill, this.seekThumb, this.seekHover);
       this.playBtn = pbtn('pause', 'Play / Pause (Space)', () => this.togglePlay());
       this.volume = h('input.vol', {
@@ -122,12 +122,14 @@
       this.qualBtn = h('button.p-chip', { title: 'Quality', onclick: (e) => this.togglePop('quality', e) });
       this.ccBtn = pbtn('captions', 'Audio and subtitles', (e) => this.togglePop('tracks', e));
       this.epsBtn = pbtn('list-video', 'Episodes', (e) => this.togglePop('episodes', e));
+      this.chBtn = pbtn('list-ordered', 'Chapters (Page Up / Page Down)', (e) => this.togglePop('chapters', e));
       this.fsBtn = pbtn('maximize', 'Fullscreen (F)', () => sofa.fullscreen());
       this.pop = h('div.p-pop');
       // Slim time bar while a held left/right skips with hidden controls (TV); not focusable.
       this.holdTime = h('div.hold-time');
       this.holdFill = h('div.hold-fill');
-      this.holdBar = h('div.hold-bar', this.holdTime, h('div.hold-track', this.holdFill));
+      this.holdPreview = this.previewBox();
+      this.holdBar = h('div.hold-bar', this.holdTime, h('div.hold-line', this.holdPreview, h('div.hold-track', this.holdFill)));
 
       this.controls = h('div.p-controls',
         h('div.p-top',
@@ -147,7 +149,7 @@
             this.boostEl,
             this.timeEl,
             h('div.spacer'),
-            this.qualBtn, this.ccBtn, this.epsBtn,
+            this.qualBtn, this.ccBtn, this.chBtn, this.epsBtn,
             sofa.tv ? null : pbtn('picture-in-picture-2', 'Picture in picture', () => this.togglePip()),
             this.fsBtn
           )
@@ -214,6 +216,10 @@
         this.versionNote = !this.tile;
         this.duration = (meta.duration || this.media.duration || 0) / 1000;
         this.markers = (meta.Marker || []).map(m => ({ type: m.type, start: m.startTimeOffset / 1000, end: m.endTimeOffset / 1000, final: !!m.final }));
+        this.chapters = (meta.Chapter || [])
+          .map((c, i) => ({ title: c.tag || `Chapter ${i + 1}`, start: (c.startTimeOffset || 0) / 1000, end: (c.endTimeOffset || 0) / 1000, thumb: c.thumb }))
+          .sort((a, b) => a.start - b.start);
+        if (this.chapters.length < 2) this.chapters = [];
         this.playbackId = uuid();
         this.scrobbled = false;
         this.skipped = new Set();
@@ -230,6 +236,7 @@
         if (this.isEpisode) this.findNext();
         this.nextBtn.style.display = this.isEpisode ? '' : 'none';
         this.epsBtn.style.display = this.isEpisode ? '' : 'none';
+        this.chBtn.style.display = this.chapters.length ? '' : 'none';
         this.app.onPlayerStart?.(this);
         await this.load(startAt, { paused: false });
       } catch (err) {
@@ -246,6 +253,7 @@
       this.audioStreams = streams.filter(s => s.streamType === 2);
       this.subStreams = streams.filter(s => s.streamType === 3);
       this.videoStream = streams.find(s => s.streamType === 1);
+      this.previewState = /\bsd\b/.test(String(this.part.indexes || '')) ? 'unknown' : 'none';
       const m = this.media;
       this.techEl.textContent = [
         resLabel(m.videoResolution),
@@ -332,7 +340,7 @@
       if (sofa.tv && (this.settings.audioBoost || 100) > 100) return 'volume boost';
       if (!DIRECT_CONTAINERS.includes(container)) return 'container ' + container;
       if (!canDecodeVideo(this.videoStream)) return 'video codec ' + this.videoStream?.codec;
-      if (audio && def && audio.id !== def.id) return 'non-default audio track';
+      if (audio && def && audio.id !== def.id && !this.canNativeAudio()) return 'non-default audio track';
       if (audio && !DIRECT_AUDIO.includes(String(audio.codec).toLowerCase())) return 'audio codec ' + audio.codec;
       const sub = this.sub;
       if (sub && !(sub.key && Subtitles.isTextSub(sub)) && !this.canNativeSub(sub)) return 'embedded or image subtitles';
@@ -349,6 +357,11 @@
       if (!audio || !LOCAL_AUDIO.includes(String(audio.codec).toLowerCase())) return false;
       const sub = this.sub;
       return !sub || !!(sub.key && Subtitles.isTextSub(sub));
+    }
+
+    // LG's player switches the sound track of a file that plays directly (a TV, not a Multi-view tile, and it worked before).
+    canNativeAudio() {
+      return NATIVE_AUDIO && !this.tile && !this.noNativeAudio;
     }
 
     // Embedded text subtitle that LG's player can draw (a TV, not a Multi-view tile, and it worked before).
@@ -369,7 +382,8 @@
       } catch (e) { sofa.log('selectStreams failed', String(e)); }
 
       const q = this.quality;
-      const direct = q === 'direct' && !this.forceHls ? this.canDirectPlay() : 'quality setting';
+      const direct = q === 'direct' && !this.forceHls ? this.canDirectPlay() : this.forceHls ? 'direct play failed' : 'quality setting';
+      this.convertReason = direct === true ? null : direct;
       const local = direct !== true && q === 'direct' && !this.forceHls && this.canLocalAudio();
       const sub = this.sub;
 
@@ -379,6 +393,9 @@
         this.video.src = this.plex.url(this.part.key, { 'X-Plex-Token': this.plex.server.token });
         this.video.addEventListener('loadedmetadata', () => { if (startAt) this.video.currentTime = startAt; }, { once: true });
         if (this.canNativeSub(sub)) this.video.addEventListener('loadedmetadata', () => this.setNativeSub(sub), { once: true });
+        const def = this.audioStreams.find(a => a.default) || this.audioStreams[0];
+        const audio = this.audio;
+        if (audio && def && audio.id !== def.id) this.video.addEventListener('loadedmetadata', () => this.setNativeAudio(audio), { once: true });
         this.watchdog = setTimeout(() => {
           if (this.mode === 'direct' && this.video.readyState < 2) this.fallbackToHls('direct play timed out');
         }, 20000);
@@ -687,6 +704,29 @@
       }
     }
 
+    // Play another sound track of the file with LG's player. If the TV refuses, the server converts instead.
+    async setNativeAudio(a) {
+      const src = this.video.src;
+      // LG numbers the file's sound tracks in file order.
+      const index = this.audioStreams.slice().sort((x, y) => (x.index ?? 0) - (y.index ?? 0)).indexOf(a);
+      const id = this.nativeMediaId || (this.nativeMediaId = await this.lgMediaId());
+      if (this.video.src !== src) return;
+      let r = id ? await sofa.luna('luna://com.webos.media/selectTrack', { mediaId: id, type: 'audio', index }) : { returnValue: false, errorText: 'no media id' };
+      let how = 'luna';
+      // Fallback: the browser's own track list, when it lists the same tracks.
+      const tracks = this.video.audioTracks;
+      if (r.returnValue === false && tracks && tracks.length === this.audioStreams.length) {
+        for (let i = 0; i < tracks.length; i++) tracks[i].enabled = i === index;
+        r = { returnValue: true };
+        how = 'audioTracks';
+      }
+      sofa.log('native audio', { mediaId: id, audio: a.id, index, how, ok: r.returnValue !== false, error: r.errorText });
+      if (r.returnValue === false && this.video.src === src) {
+        this.noNativeAudio = true;
+        this.load(this.time());
+      }
+    }
+
     destroyStream() {
       this.nativeMediaId = null;
       clearTimeout(this.watchdog);
@@ -783,11 +823,7 @@
       const t = Math.max(0, Math.min(this.duration - 1, (this.holdTarget ?? this.time()) + dir * step));
       if (this.mode === 'hls' || this.mode === 'local') this.holdTarget = t; else this.seekTo(t);
       // A TV keeps the controls hidden while seeking; the slim bar shows where a hold is.
-      if (repeat && sofa.tv && !this.root.classList.contains('show-ui')) {
-        this.holdBar.classList.add('on');
-        clearTimeout(this.holdBarTimer);
-        this.holdBarTimer = setTimeout(() => this.holdBar.classList.remove('on'), 2000);
-      }
+      if (repeat) this.flashHoldBar(t);
       this.updateUi();
     }
 
@@ -870,7 +906,72 @@
       this.markersEl.replaceChildren(...this.markers.map(m => h('div.mk', {
         title: m.type,
         style: { left: `${(m.start / this.duration) * 100}%`, width: `${((m.end - m.start) / this.duration) * 100}%` }
-      })));
+      })), ...this.chapters.slice(1).map(c => h('div.ch', { style: { left: `${(c.start / this.duration) * 100}%` } })));
+    }
+
+    // ---------- preview pictures and chapters ----------
+    // A box with a preview picture, the time and the chapter name; it follows a time on its parent's width.
+    previewBox() {
+      const img = h('img', { alt: '', decoding: 'async' });
+      const box = h('div.seek-hover', img, h('span.pv-text'));
+      img.addEventListener('load', () => { if (img.getAttribute('src')) this.previewState = 'ok'; });
+      // The server made no pictures for this file after all: stop asking (unless some loaded already).
+      img.addEventListener('error', () => {
+        if (!img.getAttribute('src')) return;
+        if (this.previewState !== 'ok') this.previewState = 'none';
+        box.classList.remove('pic');
+      });
+      return box;
+    }
+
+    // Plex's preview pictures ("video preview thumbnails"), one every few seconds of the file; null when there are none.
+    previewUrl(t) {
+      if (this.previewState === 'none' || !this.part?.id || !this.plex.server) return null;
+      const ms = Math.max(0, Math.floor(t / 10) * 10) * 1000;
+      return this.plex.url(`/library/parts/${this.part.id}/indexes/sd/${ms}`, { 'X-Plex-Token': this.plex.server.token });
+    }
+
+    showPreview(box, t) {
+      if (!this.meta) return;
+      const d = this.duration || 1;
+      const url = this.previewUrl(t);
+      const img = box.firstChild;
+      if (url && img.getAttribute('src') !== url) img.src = url;
+      box.classList.toggle('pic', !!url);
+      const ch = this.chapterAt(t);
+      box.lastChild.replaceChildren(h('b', fmtTime(t)), ch ? h('small', ch.title) : '');
+      // Keep the box inside its bar at both ends.
+      const w = box.parentElement.clientWidth, half = box.offsetWidth / 2;
+      box.style.left = `${Math.max(half, Math.min(w - half, (t / d) * w))}px`;
+    }
+
+    chapterAt(t) {
+      let cur = null;
+      for (const c of this.chapters || []) if (c.start <= t + 0.5) cur = c;
+      return cur;
+    }
+
+    // Next (dir 1) or previous (dir -1) chapter. Back goes to the start of the current chapter first,
+    // unless it began less than 3 s ago.
+    jumpChapter(dir) {
+      if (!this.chapters?.length) return;
+      const t = this.holdTarget ?? this.time();
+      this.holdTarget = null;
+      const c = dir > 0 ? this.chapters.find(x => x.start > t + 1) : this.chapters.filter(x => x.start < t - 3).pop() || this.chapters[0];
+      if (!c) return toast('This is the last chapter.');
+      this.seekTo(c.start);
+      this.flashHoldBar(c.start);
+      if (!sofa.tv || this.root.classList.contains('show-ui')) toast(c.title);
+    }
+
+    // The slim time bar with the preview, for 2 s, while the controls are hidden (TV).
+    flashHoldBar(t) {
+      if (!sofa.tv || this.root.classList.contains('show-ui')) return;
+      this.holdBar.classList.add('on');
+      clearTimeout(this.holdBarTimer);
+      this.holdBarTimer = setTimeout(() => this.holdBar.classList.remove('on'), 2000);
+      this.updateUi();
+      this.showPreview(this.holdPreview, t ?? this.time());
     }
 
     async findNext() {
@@ -1024,6 +1125,15 @@
         body = h('div.qmenu', h('div.eyebrow', 'Quality'),
           QUALITY.map(q => item('t-item', q.id === this.quality, q.label, null, () => this.changeQuality(q.id))),
           item('t-item', this.stats.isOn, 'Playback stats', 'Buffer, segments, errors (D)', () => this.toggleStats()));
+      } else if (kind === 'chapters') {
+        const cur = this.chapterAt(this.time());
+        body = h('div.eps-panel', h('div.eyebrow', 'Chapters'),
+          this.chapters.map(c => {
+            const pic = c.thumb ? this.plex.image(c.thumb, 192, 108) : this.previewUrl(c.start);
+            return h('button.e-item' + (c === cur ? '.active' : ''), { onclick: () => { this.closePop(); this.seekTo(c.start); } },
+              h('div.art', pic ? h('img', { src: pic, loading: 'lazy', alt: '' }) : null),
+              h('span', h('b', c.title), h('small', fmtTime(c.start))));
+          }));
       } else {
         const season = (this.leaves || []).filter(l => l.parentRatingKey === this.meta.parentRatingKey);
         body = h('div.eps-panel', h('div.eyebrow', this.meta.parentTitle || 'Episodes'),
@@ -1037,6 +1147,7 @@
       this.pop.replaceChildren(body);
       this.pop.dataset.kind = kind;
       this.pop.classList.add('on');
+      body.querySelector('.active')?.scrollIntoView({ block: 'nearest' });
     }
     closePop() {
       this.pop.classList.remove('on');
@@ -1097,6 +1208,12 @@
       if (a.id === this.audioId) return;
       this.audioId = a.id;
       if (langOf(a)) this.saveSeriesPref({ audioLang: langOf(a) });
+      // A file that plays directly on a TV switches its sound track without reloading, when the TV plays that sound.
+      if (this.mode === 'direct' && this.canNativeAudio() && DIRECT_AUDIO.includes(String(a.codec).toLowerCase())) {
+        this.setNativeAudio(a);
+        this.plex.selectStreams(this.part.id, { audioStreamID: a.id }).catch(() => {});
+        return;
+      }
       this.forceHls = false;
       this.load(this.time());
     }
@@ -1153,12 +1270,10 @@
       this.timeEl.textContent = `${fmtTime(t)} / ${fmtTime(d)}`;
       this.seekFill.style.width = `${(t / d) * 100}%`;
       this.seekThumb.style.left = `${(t / d) * 100}%`;
-      if (document.activeElement === this.seek) {
-        this.seekHover.textContent = fmtTime(t);
-        this.seekHover.style.left = `${(t / d) * 100}%`;
-      }
+      if (document.activeElement === this.seek) this.showPreview(this.seekHover, t);
       this.holdTime.textContent = this.timeEl.textContent;
       this.holdFill.style.width = this.seekFill.style.width;
+      if (this.holdBar.classList.contains('on')) this.showPreview(this.holdPreview, t);
       const b = this.video.buffered;
       this.seekBuf.style.width = b.length ? `${(b.end(b.length - 1) / d) * 100}%` : '0';
       this.ccBtn.classList.toggle('on', this.subId != null);
@@ -1177,7 +1292,8 @@
     onKey(e) {
       if (this.tile || !this.root.classList.contains('on')) return;
       if (e.target.tagName === 'INPUT' && e.target.type !== 'range') return;
-      const k = e.key.toLowerCase();
+      // LG remotes send CH +/- as key codes 33/34, sometimes without a key name.
+      const k = e.keyCode === 33 ? 'pageup' : e.keyCode === 34 ? 'pagedown' : e.key.toLowerCase();
       // TV remote: with the controls visible the arrows move the focus (tvnav.js). With them hidden,
       // OK plays/pauses (or skips), left/right seek and up/down show the controls.
       // On the seek bar left/right scrub (held: faster) and OK plays at the chosen spot or plays/pauses.
@@ -1207,6 +1323,7 @@
         arrowdown: () => { this.video.volume = Math.max(0, this.video.volume - 0.05); },
         f: () => sofa.fullscreen(), m: () => { this.video.muted = !this.video.muted; },
         n: () => this.playNext(), s: () => this.doSkip(), d: () => this.toggleStats(),
+        pageup: () => this.jumpChapter(-1), pagedown: () => this.jumpChapter(1),
         escape: () => {
           if (this.pop.classList.contains('on')) return this.closePop();
           if (!sofa.tv && window.innerHeight === screen.height && window.innerWidth === screen.width) sofa.fullscreen(false);
@@ -1217,8 +1334,8 @@
       if (map[k]) {
         e.preventDefault();
         map[k]();
-        // On a TV, seeking with the arrows keeps the controls hidden.
-        if (!(sofa.tv && (k === 'arrowleft' || k === 'arrowright'))) this.poke();
+        // On a TV, seeking with the arrows or by chapter keeps the controls hidden.
+        if (!(sofa.tv && ['arrowleft', 'arrowright', 'pageup', 'pagedown'].includes(k))) this.poke();
       }
     }
   }

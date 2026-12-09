@@ -44,10 +44,11 @@ First start: click **Sign in with Plex**. Your browser opens plex.tv. Sign in th
 - Pin series, movies or collections to the sidebar.
 - Multi-view: up to four streams at once. Click a tile to move the audio to it.
 - Plex Home profiles ("Who's watching?") with parental controls per managed profile: rating limit, unrated titles, libraries, PIN to leave and Multi-view.
-- Quality: Direct Play (original file) or a fixed bitrate. If a file cannot play directly, the app switches to a converted stream.
+- Quality: Direct Play (original file) or a fixed bitrate. If a file cannot play directly, the app switches to a converted stream. On an LG TV, a second sound track, Dolby TrueHD and MPEG-TS files also play directly when the TV can play them; the playback stats say why a stream is converted.
 - Audio and subtitle selection in the player. The app remembers your choice per series.
 - Subtitle style: size, color, background and position (Settings).
 - Skip intro / skip credits buttons (optional automatic skip).
+- Seek bar previews: a picture of the spot and its chapter name, when the server made preview thumbnails. Chapter marks on the seek bar, a Chapters list in the player, and Page Up / Page Down (CH +/− on an LG remote) to jump between chapters.
 - Next-episode countdown and auto-play.
 - Watch progress and watched status sync to the server.
 
@@ -62,6 +63,7 @@ First start: click **Sign in with Plex**. Your browser opens plex.tv. Sign in th
 | M | Mute |
 | S | Skip intro / credits |
 | N | Next episode |
+| Page Up / Page Down | Previous / next chapter (CH +/− on an LG remote) |
 | D | Show or hide the playback stats |
 | Esc | Leave fullscreen, then leave the player |
 

@@ -445,11 +445,20 @@ body.bare #rail { display: none; }
 .seek-markers { position: absolute; left: 0; right: 0; height: 100%; pointer-events: none; }
 .mk { position: absolute; top: 50%; height: 4px; transform: translateY(-50%); background: var(--marker); }
 .seek-hover { position: absolute; bottom: 22px; transform: translateX(-50%); background: rgba(0,0,0,.85); padding: 2px 7px; border-radius: 5px; font-size: 12px; font-variant-numeric: tabular-nums; opacity: 0; pointer-events: none; }
+.seek-hover img { display: none; width: 240px; height: 135px; object-fit: cover; border-radius: 4px; margin: 3px -3px 4px; background: #111; }
+.seek-hover.pic { padding: 2px 5px; }
+.seek-hover.pic img { display: block; }
+.seek-hover .pv-text { display: block; text-align: center; white-space: nowrap; }
+.seek-hover .pv-text small { display: block; max-width: 240px; overflow: hidden; text-overflow: ellipsis; color: #c9c9d1; font-size: 11px; }
+.ch { position: absolute; top: 50%; width: 2px; height: 8px; margin-left: -1px; transform: translateY(-50%); background: rgba(0,0,0,.7); }
 .seek:hover .seek-hover, .seek:focus .seek-hover { opacity: 1; }
 .seek:focus::before, .seek:focus .seek-fill, .seek:focus .seek-buf, .seek:focus .mk { height: 6px; }
 .hold-bar { position: absolute; left: 0; right: 0; bottom: 0; z-index: 3; padding: 24px 40px 20px; background: linear-gradient(transparent, rgba(0,0,0,.7)); opacity: 0; transition: opacity .2s ease; pointer-events: none; }
 .hold-bar.on { opacity: 1; }
 .hold-time { font-size: 14px; font-variant-numeric: tabular-nums; color: #e4e4ea; }
+.hold-line { position: relative; }
+.hold-bar .seek-hover { bottom: 14px; opacity: 1; }
+.hold-bar .seek-hover:not(.pic) { display: none; }
 .hold-track { margin-top: 8px; height: 4px; border-radius: 2px; background: rgba(255,255,255,.2); overflow: hidden; }
 .hold-fill { height: 100%; background: var(--accent); }
 
