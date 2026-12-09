@@ -11,6 +11,8 @@
 
   // The layer that takes the remote: the newest dialog, then the search, the player, Multi-view, the page.
   function layer() {
+    const menu = document.querySelector('.menu-pop');
+    if (menu) return menu;
     const modals = document.querySelectorAll('.modal-bg');
     if (modals.length) return modals[modals.length - 1];
     const pal = document.getElementById('palette');
@@ -117,7 +119,7 @@
       return;
     }
     const pop = document.querySelector('.menu-pop');
-    if (pop) { pop.remove(); return; }
+    if (pop) { pop.remove(); if (pop.owner) focusEl(pop.owner); return; }
     if (!a) return;
     if (a.palette && a.palette.isOpen) return a.palette.close();
     if (on(document.getElementById('player'))) {
@@ -178,6 +180,12 @@
       t.classList.toggle('adjusting');
       return;
     }
+    // A drop-down opens our own list: the TV's built-in one hangs the app when Back is pressed while it is open.
+    if (code === KEY.ENTER && t.tagName === 'SELECT') {
+      e.preventDefault();
+      openSelect(t);
+      return;
+    }
     // OK clicks the focused control. Lists and text fields keep their own OK behaviour.
     if (code === KEY.ENTER && t !== document.body && t.click) {
       const text = t.tagName === 'TEXTAREA' || (t.tagName === 'INPUT' && !/^(checkbox|radio|button|submit)$/.test(t.type));
@@ -186,6 +194,46 @@
       t.click();
     }
   });
+
+  // The pointer of a Magic Remote opens our list too, never the built-in one.
+  document.addEventListener('mousedown', (e) => {
+    const sel = e.target && e.target.closest && e.target.closest('select');
+    if (!sel || sel.disabled) return;
+    e.preventDefault();
+    openSelect(sel);
+  }, true);
+
+  // The options of a <select> as a list of buttons next to it; picking one sets the value and sends 'change'.
+  function openSelect(sel) {
+    const old = document.querySelector('.menu-pop');
+    if (old) old.remove();
+    const pop = document.createElement('div');
+    pop.className = 'menu-pop';
+    pop.owner = sel;
+    const close = () => { pop.remove(); focusEl(sel); };
+    let current = null;
+    Array.from(sel.options).forEach((o) => {
+      if (o.disabled) return;
+      const b = document.createElement('button');
+      b.className = 't-item' + (o.selected ? ' active' : '');
+      b.textContent = o.text;
+      b.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        const changed = sel.value !== o.value;
+        sel.value = o.value;
+        close();
+        if (changed) sel.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      if (o.selected) current = b;
+      pop.appendChild(b);
+    });
+    document.body.appendChild(pop);
+    const r = sel.getBoundingClientRect(), w = Math.max(pop.offsetWidth, r.width), ht = pop.offsetHeight;
+    pop.style.minWidth = r.width + 'px';
+    pop.style.left = Math.max(8, Math.min(r.left, window.innerWidth - w - 8)) + 'px';
+    pop.style.top = (r.bottom + ht + 8 > window.innerHeight ? Math.max(8, r.top - ht - 6) : r.bottom + 6) + 'px';
+    focusEl(current || pop.querySelector('button'));
+  }
 
   // A closed dialog or a new page removes the focused control; the next arrow press finds a new one.
   document.addEventListener('focusin', (e) => { if (e.target && e.target.getBoundingClientRect) lastRect = e.target.getBoundingClientRect(); });
