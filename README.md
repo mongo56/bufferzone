@@ -48,7 +48,7 @@ First start: click **Sign in with Plex**. Your browser opens plex.tv. Sign in th
 - Audio and subtitle selection in the player. The app remembers your choice per series.
 - Subtitle style: size, color, background and position (Settings).
 - Skip intro / skip credits buttons (optional automatic skip).
-- Seek bar previews: a picture of the spot and its chapter name, when the server made preview thumbnails. Chapter marks on the seek bar, a Chapters list in the player, and Page Up / Page Down (CH +/− on an LG remote) to jump between chapters.
+- Seek bar previews: a picture of the spot and its chapter name, when the server made preview thumbnails; otherwise the picture of the chapter, when the file has chapter pictures. Chapter marks on the seek bar, a Chapters list in the player, and Page Up / Page Down (CH +/− on an LG remote) to jump between chapters.
 - Next-episode countdown and auto-play.
 - Watch progress and watched status sync to the server.
 

@@ -917,7 +917,7 @@
       img.addEventListener('load', () => { if (img.getAttribute('src')) this.previewState = 'ok'; });
       // The server made no pictures for this file after all: stop asking (unless some loaded already).
       img.addEventListener('error', () => {
-        if (!img.getAttribute('src')) return;
+        if (!img.getAttribute('src') || this.previewState === 'none') return;
         if (this.previewState !== 'ok') this.previewState = 'none';
         box.classList.remove('pic');
       });
@@ -934,11 +934,12 @@
     showPreview(box, t) {
       if (!this.meta) return;
       const d = this.duration || 1;
-      const url = this.previewUrl(t);
+      const ch = this.chapterAt(t);
+      // Without preview thumbnails on the server, the picture of the chapter (when it has one) stands in.
+      const url = this.previewUrl(t) || (ch?.thumb ? this.plex.image(ch.thumb, 320, 180) : null);
       const img = box.firstChild;
       if (url && img.getAttribute('src') !== url) img.src = url;
       box.classList.toggle('pic', !!url);
-      const ch = this.chapterAt(t);
       box.lastChild.replaceChildren(h('b', fmtTime(t)), ch ? h('small', ch.title) : '');
       // Keep the box inside its bar at both ends.
       const w = box.parentElement.clientWidth, half = box.offsetWidth / 2;
