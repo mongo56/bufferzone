@@ -122,7 +122,7 @@
       this.qualBtn = h('button.p-chip', { title: 'Quality', onclick: (e) => this.togglePop('quality', e) });
       this.ccBtn = pbtn('captions', 'Audio and subtitles', (e) => this.togglePop('tracks', e));
       this.epsBtn = pbtn('list-video', 'Episodes', (e) => this.togglePop('episodes', e));
-      this.chBtn = pbtn('list-ordered', 'Chapters (Page Up / Page Down)', (e) => this.togglePop('chapters', e));
+      this.chBtn = pbtn('list-ordered', sofa.tv ? 'Chapters (CH + / CH -)' : 'Chapters (Page Up / Page Down)', (e) => this.togglePop('chapters', e));
       this.fsBtn = pbtn('maximize', 'Fullscreen (F)', () => sofa.fullscreen());
       this.pop = h('div.p-pop');
       // Slim time bar while a held left/right skips with hidden controls (TV); not focusable.
@@ -914,11 +914,13 @@
     previewBox() {
       const img = h('img', { alt: '', decoding: 'async' });
       const box = h('div.seek-hover', img, h('span.pv-text'));
-      img.addEventListener('load', () => { if (img.getAttribute('src')) this.previewState = 'ok'; });
-      // The server made no pictures for this file after all: stop asking (unless some loaded already).
+      // Only preview thumbnails count here; a chapter picture says nothing about them.
+      const isIndex = () => /\/indexes\/sd\//.test(img.getAttribute('src') || '');
+      img.addEventListener('load', () => { if (isIndex()) this.previewState = 'ok'; });
+      // The server made no thumbnails for this file after all: stop asking (unless some loaded already).
       img.addEventListener('error', () => {
-        if (!img.getAttribute('src') || this.previewState === 'none') return;
-        if (this.previewState !== 'ok') this.previewState = 'none';
+        if (!img.getAttribute('src')) return;
+        if (isIndex() && this.previewState !== 'ok') this.previewState = 'none';
         box.classList.remove('pic');
       });
       return box;
@@ -1293,8 +1295,9 @@
     onKey(e) {
       if (this.tile || !this.root.classList.contains('on')) return;
       if (e.target.tagName === 'INPUT' && e.target.type !== 'range') return;
-      // LG remotes send CH +/- as key codes 33/34, sometimes without a key name.
-      const k = e.keyCode === 33 ? 'pageup' : e.keyCode === 34 ? 'pagedown' : e.key.toLowerCase();
+      // Page Up / Page Down: previous / next chapter. LG remotes send CH + / CH - as the same key codes
+      // (sometimes without a key name), and there CH + (up) means the next chapter.
+      const k = e.keyCode === 33 ? (sofa.tv ? 'pagedown' : 'pageup') : e.keyCode === 34 ? (sofa.tv ? 'pageup' : 'pagedown') : e.key.toLowerCase();
       // TV remote: with the controls visible the arrows move the focus (tvnav.js). With them hidden,
       // OK plays/pauses (or skips), left/right seek and up/down show the controls.
       // On the seek bar left/right scrub (held: faster) and OK plays at the chosen spot or plays/pauses.
