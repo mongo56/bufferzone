@@ -195,15 +195,23 @@
     // Watch state
     scrobble(ratingKey) { return this.get('/:/scrobble', { identifier: 'com.plexapp.plugins.library', key: ratingKey }); }
     unscrobble(ratingKey) { return this.get('/:/unscrobble', { identifier: 'com.plexapp.plugins.library', key: ratingKey }); }
-    timeline({ ratingKey, state, time, duration, sessionId }) {
+    timeline({ ratingKey, state, time, duration, sessionId, timeout }) {
       return sofa.http({
         url: this.url('/:/timeline', {
           ratingKey, key: `/library/metadata/${ratingKey}`, state,
           time: Math.round(time), duration: Math.round(duration),
           hasMDE: 1
         }),
-        headers: { ...this.clientHeaders(), 'X-Plex-Token': this.server.token, 'X-Plex-Session-Identifier': sessionId }
+        headers: { ...this.clientHeaders(), 'X-Plex-Token': this.server.token, 'X-Plex-Session-Identifier': sessionId },
+        timeout
       });
+    }
+    // The server's stop of a stream (the owner ended it), from a MediaContainer of a timeline or decision answer.
+    termination(mc) {
+      if (!mc || typeof mc !== 'object') return null;
+      const text = mc.terminationText ? String(mc.terminationText) : '';
+      if (mc.terminationCode == null && !text) return null;
+      return { code: mc.terminationCode ?? null, text };
     }
 
     // Stream selection on the server (affects transcode output)

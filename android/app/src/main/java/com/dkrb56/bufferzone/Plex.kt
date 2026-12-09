@@ -6,24 +6,41 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
+import java.io.IOException
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
 
 // Plex API client: plex.tv sign-in, server discovery, the Plex Media Server API, Plex Home and the Discover watchlist.
 // Same requests as renderer/js/plex.js in the desktop app.
 
 class PlexException(message: String, val status: Int = 0) : Exception(message)
+
+/** The server owner stopped the stream on purpose: Plex's stop code and the owner's text ("" when none). */
+class Termination(val code: Int?, val text: String)
+
+/** The stop of a stream from a MediaContainer of a timeline or decision answer, else null. */
+fun termination(mc: JSONObject?): Termination? {
+    if (mc == null) return null
+    val text = mc.str("terminationText") ?: ""
+    val code = mc.int("terminationCode")
+    if (code == null && text.isEmpty()) return null
+    return Termination(code, text)
+}
 
 // ---------- JSON helpers ----------
 fun JSONObject.str(k: String): String? = if (has(k) && !isNull(k)) optString(k) else null
@@ -235,6 +252,26 @@ class Plex(val clientId: String) {
         return (list as? JSONArray)?.objects()?.map { Resource(it) }?.filter { (it.j.str("provides") ?: "").contains("server") } ?: emptyList()
     }
 
+    /** GET <uri>/identity; true on a 2xx answer. Cancelling the coroutine cancels the HTTP call, so a dead address does not hold up the caller. */
+    private suspend fun identityOk(uri: String, token: String?): Boolean {
+        val call = runCatching {
+            val b = Request.Builder().url("$uri/identity").get()
+            clientHeaders().forEach { (k, v) -> b.header(k, v) }
+            if (token != null) b.header("X-Plex-Token", token)
+            http.newBuilder().callTimeout(6000, TimeUnit.MILLISECONDS).build().newCall(b.build())
+        }.getOrNull() ?: return false
+        return suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) { if (cont.isActive) cont.resume(false) }
+                override fun onResponse(call: Call, response: okhttp3.Response) {
+                    val ok = response.use { it.isSuccessful }
+                    if (cont.isActive) cont.resume(ok)
+                }
+            })
+        }
+    }
+
     /** Tries all connections in parallel; a direct connection wins over the Plex relay. Null when the server is unreachable. */
     suspend fun probe(res: Resource): Connection? {
         val token = res.accessToken ?: this.token
@@ -242,7 +279,7 @@ class Plex(val clientId: String) {
         suspend fun first(list: List<Connection>): Connection? = coroutineScope {
             if (list.isEmpty()) return@coroutineScope null
             val result = CompletableDeferred<Connection?>()
-            val jobs = list.map { c -> launch { if (request("${c.uri}/identity", token = token, timeoutMs = 6000).ok) result.complete(c) } }
+            val jobs = list.map { c -> launch { if (identityOk(c.uri, token)) result.complete(c) } }
             launch { jobs.joinAll(); result.complete(null) }
             val r = withTimeoutOrNull(7000) { result.await() }
             coroutineContext.cancelChildren()
@@ -330,13 +367,19 @@ class Plex(val clientId: String) {
     // Watch state
     suspend fun scrobble(rk: String) = get("/:/scrobble", mapOf("identifier" to "com.plexapp.plugins.library", "key" to rk))
     suspend fun unscrobble(rk: String) = get("/:/unscrobble", mapOf("identifier" to "com.plexapp.plugins.library", "key" to rk))
-    suspend fun timeline(rk: String, state: String, timeMs: Long, durationMs: Long, sessionId: String) {
+    /** Returns the server's stop of the stream when the answer has one, else null (also on an error or a timeout). */
+    suspend fun timeline(rk: String, state: String, timeMs: Long, durationMs: Long, sessionId: String, timeoutMs: Long? = null): Termination? {
         val u = url("/:/timeline", mapOf("ratingKey" to rk, "key" to "/library/metadata/$rk", "state" to state, "time" to timeMs, "duration" to durationMs, "hasMDE" to 1))
-        withContext(Dispatchers.IO) {
+        return withContext(Dispatchers.IO) {
             val b = Request.Builder().url(u)
             clientHeaders().forEach { (k, v) -> b.header(k, v) }
             b.header("X-Plex-Token", server?.token ?: "").header("X-Plex-Session-Identifier", sessionId)
-            runCatching { http.newCall(b.build()).execute().close() }
+            val client = if (timeoutMs != null) http.newBuilder().callTimeout(timeoutMs, TimeUnit.MILLISECONDS).build() else http
+            runCatching {
+                client.newCall(b.build()).execute().use { r ->
+                    termination((JSONTokener(r.body?.string() ?: "").nextValue() as? JSONObject)?.optJSONObject("MediaContainer"))
+                }
+            }.getOrNull()
         }
     }
     suspend fun selectStreams(partId: Long, audioId: Long?, subtitleId: Long?) =

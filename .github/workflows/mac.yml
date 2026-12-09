@@ -1,0 +1,149 @@
+# Builds the macOS dmg (Apple chip) on a GitHub Mac runner and adds it to the release.
+# Runs by itself when a release is published; "Run workflow" builds it again for a tag.
+# "Run workflow" with an empty tag builds the chosen branch as a test: no upload, the dmg stays on the run page for 7 days.
+name: mac
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag, for example v0.2.14. Empty = test build of the chosen branch, without upload
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  mac:
+    runs-on: macos-latest
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      TEST: ${{ github.event_name == 'workflow_dispatch' && inputs.tag == '' }}
+    steps:
+      - name: Checkout the release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG || github.ref }}
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Check the version against the tag
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          if [ "$TEST" = "true" ]; then
+            echo "test build of $GITHUB_REF_NAME, version $VERSION, no upload"
+            exit 0
+          fi
+          if [ "v$VERSION" != "$TAG" ]; then
+            echo "package.json version $VERSION does not match tag $TAG"
+            exit 1
+          fi
+
+      # The sound converter (FFmpeg) is built by scripts/build-ffmpeg-mac.sh; a new version of that script builds it again.
+      - name: Cache the sound converter
+        uses: actions/cache@v4
+        with:
+          path: vendor/ffmpeg/darwin-arm64
+          key: ffmpeg-mac-${{ hashFiles('scripts/build-ffmpeg-mac.sh') }}
+
+      - name: Build the dmg
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: npm run dist:mac
+
+      - name: Start test
+        run: |
+          DMG="dist/BufferZone-$VERSION-mac.dmg"
+          test -f "$DMG"
+          MOUNT=$(mktemp -d)
+          hdiutil attach "$DMG" -nobrowse -readonly -mountpoint "$MOUNT"
+          APPDIR=$(mktemp -d)
+          cp -R "$MOUNT/Buffer Zone.app" "$APPDIR/"
+          for i in 1 2 3 4 5; do
+            hdiutil detach "$MOUNT" && break
+            echo "detach failed, retry $i"
+            sleep 3
+          done
+          APP="$APPDIR/Buffer Zone.app"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          LOG="$HOME/Library/Application Support/Buffer Zone/buffer-zone.log"
+          rm -f "$LOG"
+          "$APP/Contents/MacOS/Buffer Zone" > "$RUNNER_TEMP/app-out.txt" 2>&1 &
+          PID=$!
+          OK=0
+          for i in $(seq 1 30); do
+            if [ -f "$LOG" ] && grep -q "start $VERSION" "$LOG"; then
+              OK=1
+              break
+            fi
+            sleep 1
+          done
+          echo "--- buffer-zone.log ---"
+          cat "$LOG" || true
+          echo "--- app output ---"
+          cat "$RUNNER_TEMP/app-out.txt" || true
+          kill "$PID" 2>/dev/null || true
+          if [ "$OK" != "1" ]; then
+            echo "The app did not log 'start $VERSION' within 30 s"
+            exit 1
+          fi
+          echo "start test passed: start $VERSION"
+          echo "dmg size: $(du -h "$DMG" | cut -f 1)"
+
+          # The sound converter in the app: Apple chip, system libraries only, signed, E-AC3 and https.
+          FF="$APP/Contents/Resources/ffmpeg/ffmpeg"
+          test -x "$FF"
+          ARCHS=$(lipo -archs "$FF")
+          if [ "$ARCHS" != "arm64" ]; then echo "ffmpeg architectures: $ARCHS"; exit 1; fi
+          echo "ffmpeg: arm64"
+          if ! "$FF" -hide_banner -decoders | grep -qE '^ A[^ ]* +eac3 '; then echo "ffmpeg has no eac3 decoder"; exit 1; fi
+          echo "decoders: eac3"
+          if ! "$FF" -hide_banner -protocols | grep -qE '^ +https$'; then echo "ffmpeg has no https protocol"; exit 1; fi
+          echo "protocols: https"
+          otool -L "$FF"
+          OTHER=$(otool -L "$FF" | tail -n +2 | awk '{print $1}' | grep -v -e '^/usr/lib/' -e '^/System/' || true)
+          if [ -n "$OTHER" ]; then echo "ffmpeg links libraries outside macOS: $OTHER"; exit 1; fi
+          echo "libraries: system only"
+          codesign --verify --strict --verbose=2 "$FF"
+          "$FF" -hide_banner -loglevel error -rw_timeout 15000000 -f s16le -ar 8000 -ac 1 -i https://ffmpeg.org/favicon.ico -map 0 -c copy -f null -
+          echo "tls probe ok"
+
+          # Play check: a file with E-AC3 sound through the packaged local-audio.js and this converter.
+          TEST_FILE="$RUNNER_TEMP/test.mkv"
+          if "$FF" -hide_banner -loglevel error -y -f lavfi -i testsrc=size=1280x720:rate=25:duration=30 -f lavfi -i sine=frequency=440:duration=30 -ac 6 -pix_fmt yuv420p -c:v h264_videotoolbox -allow_sw 1 -g 50 -b:v 2M -c:a eac3 -b:a 384k "$TEST_FILE"; then
+            echo "test file: made with the bundled ffmpeg"
+          else
+            echo "test file: the bundled ffmpeg could not make it; Homebrew ffmpeg makes the test file only"
+            brew install ffmpeg
+            "$(brew --prefix)/bin/ffmpeg" -hide_banner -loglevel error -y -f lavfi -i testsrc=size=1280x720:rate=25:duration=30 -f lavfi -i sine=frequency=440:duration=30 -ac 6 -pix_fmt yuv420p -c:v libx264 -g 50 -b:v 2M -c:a eac3 -b:a 384k "$TEST_FILE"
+          fi
+          npx electron scripts/check-local-sound.js "$APP/Contents/Resources" "$TEST_FILE"
+          sleep 1
+          if pgrep -x ffmpeg; then echo "an ffmpeg process is still running"; exit 1; fi
+          echo "no ffmpeg left"
+
+      - name: Upload the dmg to the release
+        if: env.TEST != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" "dist/BufferZone-$VERSION-mac.dmg" --clobber
+
+      - name: Keep the test dmg on the run page
+        if: env.TEST == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: BufferZone-${{ env.VERSION }}-mac-test
+          path: dist/BufferZone-${{ env.VERSION }}-mac.dmg
+          retention-days: 7
+          if-no-files-found: error

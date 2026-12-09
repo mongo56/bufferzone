@@ -1,7 +1,7 @@
 // Video player: direct play or HLS from the Plex transcoder, track selection,
 // styled subtitles, skip intro/credits, auto-play next episode, watch tracking.
 (function () {
-  const { h, fmtTime, fmtDuration, epCode, toast, pill, Subtitles, icon } = window.Sofa;
+  const { h, fmtTime, fmtDuration, epCode, toast, pill, Subtitles, icon, PlayerStats } = window.Sofa;
 
   const QUALITY = [
     { id: 'direct', label: 'Direct Play (original file)', short: 'Direct' },
@@ -37,6 +37,8 @@
   const probe = document.createElement('video');
   const canAudio = { ac3: 'audio/mp4; codecs="ac-3"', eac3: 'audio/mp4; codecs="ec-3"', dts: 'audio/mp4; codecs="dtsc"', dca: 'audio/mp4; codecs="dtsc"' };
   for (const [codec, type] of Object.entries(canAudio)) if (probe.canPlayType(type)) DIRECT_AUDIO.push(codec);
+  // Sound that the desktop app converts itself (local-audio.js), so the server sends only the original file.
+  const LOCAL_AUDIO = ['eac3'];
 
   function canDecodeVideo(stream) {
     const c = String(stream?.codec || '').toLowerCase();
@@ -45,6 +47,22 @@
     if (c === 'hevc') return MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.6.L120.90"') || !!document.createElement('video').canPlayType('video/mp4; codecs="hvc1.1.6.L120.90"');
     return false;
   }
+
+  // A version of a title (an entry of Media) is 4K when Plex says so or its picture is wider or taller than 1080p.
+  function is4k(media) {
+    return String(media?.videoResolution || '').toLowerCase() === '4k' || (media?.width || 0) > 1920 || (media?.height || 0) > 1088;
+  }
+  // The index of the best version that is not 4K (widest, then highest bitrate); -1 when there is none.
+  function bestNon4k(medias) {
+    let best = -1;
+    (medias || []).forEach((m, i) => {
+      if (is4k(m)) return;
+      const b = medias[best];
+      if (best < 0 || (m.width || 0) > (b.width || 0) || ((m.width || 0) === (b.width || 0) && (m.bitrate || 0) > (b.bitrate || 0))) best = i;
+    });
+    return best;
+  }
+  const resLabel = (r) => r && (/^\d+$/.test(r) ? r + 'p' : String(r).toUpperCase());
 
   const uuid = () => crypto.randomUUID();
   const langOf = (s) => String(s?.languageCode || '').toLowerCase();
@@ -106,6 +124,10 @@
       this.epsBtn = pbtn('list-video', 'Episodes', (e) => this.togglePop('episodes', e));
       this.fsBtn = pbtn('maximize', 'Fullscreen (F)', () => sofa.fullscreen());
       this.pop = h('div.p-pop');
+      // Slim time bar while a held left/right skips with hidden controls (TV); not focusable.
+      this.holdTime = h('div.hold-time');
+      this.holdFill = h('div.hold-fill');
+      this.holdBar = h('div.hold-bar', this.holdTime, h('div.hold-track', this.holdFill));
 
       this.controls = h('div.p-controls',
         h('div.p-top',
@@ -132,15 +154,16 @@
         )
       );
 
-      this.root.append(this.video, this.subEl, this.spinner, this.errorBox, this.skipBtn, this.nextCard, this.controls, this.pop);
+      this.root.append(this.video, this.subEl, this.spinner, this.errorBox, this.skipBtn, this.nextCard, this.controls, this.pop, this.holdBar);
       this.overlay = new Subtitles.SubtitleOverlay(this.subEl, () => this.time());
+      this.stats = new PlayerStats(this);
 
       const v = this.video;
       v.addEventListener('timeupdate', () => this.onTick());
       v.addEventListener('play', () => { this.updateUi(); this.report('playing'); });
       v.addEventListener('pause', () => { this.updateUi(); this.report('paused'); });
-      v.addEventListener('waiting', () => this.spinner.classList.add('on'));
-      v.addEventListener('playing', () => this.spinner.classList.remove('on'));
+      v.addEventListener('waiting', () => { this.spinner.classList.add('on'); this.stats.stallBegin(); });
+      v.addEventListener('playing', () => { this.spinner.classList.remove('on'); this.stats.stallEnd(); });
       v.addEventListener('canplay', () => this.spinner.classList.remove('on'));
       v.addEventListener('ended', () => this.onEnded());
       v.addEventListener('error', () => this.onVideoError());
@@ -151,6 +174,7 @@
 
       this.root.addEventListener('mousemove', () => this.poke());
       document.addEventListener('keydown', (e) => this.onKey(e));
+      document.addEventListener('keyup', (e) => { if (this.hold && e.key === this.hold.key) this.endHold(); });
       document.addEventListener('click', (e) => {
         if (!this.pop.contains(e.target) && !e.target.closest('[data-pop]')) this.closePop();
       });
@@ -171,6 +195,8 @@
         document.body.classList.add('playing');
       }
       this.errorBox.classList.remove('on');
+      this.stopped = false;
+      this.stopCheck = false;
       this.spinner.classList.add('on');
       this.nextCard.classList.remove('on');
       this.skipBtn.classList.remove('on');
@@ -178,16 +204,14 @@
       this.overlay.clear();
       this.overlay.start();
       this.poke();
+      this.stats.reset();
+      if (this.settings.debugOverlay) this.stats.on(); else this.stats.off();
 
       try {
         const meta = await this.plex.metadata(item.ratingKey);
         this.meta = meta;
-        this.media = meta.Media[0];
-        this.part = this.media.Part[0];
-        const streams = this.part.Stream || [];
-        this.audioStreams = streams.filter(s => s.streamType === 2);
-        this.subStreams = streams.filter(s => s.streamType === 3);
-        this.videoStream = streams.find(s => s.streamType === 1);
+        this.useVersion(0);
+        this.versionNote = !this.tile;
         this.duration = (meta.duration || this.media.duration || 0) / 1000;
         this.markers = (meta.Marker || []).map(m => ({ type: m.type, start: m.startTimeOffset / 1000, end: m.endTimeOffset / 1000, final: !!m.final }));
         this.playbackId = uuid();
@@ -198,12 +222,6 @@
         this.isEpisode = meta.type === 'episode';
         this.titleEl.textContent = this.isEpisode ? meta.grandparentTitle : meta.title;
         this.subTitleEl.textContent = this.isEpisode ? `${epCode(meta)} · ${meta.title}` : [meta.year, meta.duration && fmtDuration(meta.duration)].filter(Boolean).join(' · ');
-        const m = this.media;
-        this.techEl.textContent = [
-          m.videoResolution && (/^\d+$/.test(m.videoResolution) ? m.videoResolution + 'p' : m.videoResolution.toUpperCase()),
-          String(m.videoCodec || '').toUpperCase(),
-          m.bitrate && `${(m.bitrate / 1000).toFixed(1)} Mbps`
-        ].filter(Boolean).join(' · ');
         this.pickTracks();
         if (this.preset.audioId != null) this.audioId = this.preset.audioId;
         if (this.preset.subId !== undefined) this.subId = this.preset.subId;
@@ -213,9 +231,64 @@
         this.nextBtn.style.display = this.isEpisode ? '' : 'none';
         this.epsBtn.style.display = this.isEpisode ? '' : 'none';
         this.app.onPlayerStart?.(this);
-        await this.load(startAt);
+        await this.load(startAt, { paused: false });
       } catch (err) {
         this.fail(err);
+      }
+    }
+
+    // Use version `i` of the title (its file, its tracks and the header line).
+    useVersion(i) {
+      this.versionIndex = i;
+      this.media = this.meta.Media[i];
+      this.part = this.media.Part[0];
+      const streams = this.part.Stream || [];
+      this.audioStreams = streams.filter(s => s.streamType === 2);
+      this.subStreams = streams.filter(s => s.streamType === 3);
+      this.videoStream = streams.find(s => s.streamType === 1);
+      const m = this.media;
+      this.techEl.textContent = [
+        resLabel(m.videoResolution),
+        String(m.videoCodec || '').toUpperCase(),
+        m.bitrate && `${(m.bitrate / 1000).toFixed(1)} Mbps`
+      ].filter(Boolean).join(' · ');
+    }
+
+    // Switch to version `i` and keep the chosen audio and subtitle (same language) on its tracks.
+    switchVersion(i) {
+      if (i === this.versionIndex) return;
+      const oldAudio = this.audio, oldSub = this.sub;
+      this.useVersion(i);
+      const lang = langOf(oldAudio);
+      const audio = oldAudio && (this.audioStreams.find(a => langOf(a) === lang && a.codec === oldAudio.codec) || this.audioStreams.find(a => langOf(a) === lang));
+      this.pickTracks();
+      if (audio) this.audioId = audio.id;
+      if (!oldSub) { this.subId = null; return; }
+      const same = this.subStreams.filter(x => langOf(x) === langOf(oldSub) && !!x.forced === !!oldSub.forced)
+        .sort((a, b) => (Subtitles.isTextSub(b) ? 1 : 0) - (Subtitles.isTextSub(a) ? 1 : 0));
+      this.subId = (same[0] || this.bestSub(langOf(oldSub), !!oldSub.forced))?.id ?? null;
+    }
+
+    // A server may refuse to convert 4K: convert the best version that is not 4K instead.
+    // Direct Play keeps the 4K version when this device can play it.
+    chooseVersion() {
+      const medias = this.meta.Media || [];
+      const from = this.versionIndex;
+      const alt = is4k(medias[0]) ? bestNon4k(medias) : -1;
+      let want = 0, reason = alt < 0 ? 'first version' : 'conversion of a 4K version';
+      if (alt >= 0) {
+        if (this.quality === 'direct' && !this.forceHls) {
+          this.switchVersion(0);
+          if (this.canDirectPlay() === true || this.canLocalAudio()) reason = 'direct play'; else want = alt;
+        } else want = alt;
+      }
+      this.switchVersion(want);
+      if (want === from) return;
+      const m = this.media;
+      sofa.log('version', { index: want, resolution: m.videoResolution, width: m.width, reason });
+      if (want !== 0 && this.versionNote) {
+        this.versionNote = false;
+        toast(`Playing the ${resLabel(m.videoResolution) || 'smaller'} version of this title.`);
       }
     }
 
@@ -266,15 +339,30 @@
       return true;
     }
 
+    // Direct Play with the sound converted on this computer (desktop only): the video must be playable here,
+    // the sound one that Chromium cannot decode, and the subtitles none or an external text file.
+    canLocalAudio() {
+      if (!sofa.localAudio || this.tile) return false;
+      if (sofa.tv && (this.settings.audioBoost || 100) > 100) return false;
+      if (!canDecodeVideo(this.videoStream)) return false;
+      const audio = this.audio;
+      if (!audio || !LOCAL_AUDIO.includes(String(audio.codec).toLowerCase())) return false;
+      const sub = this.sub;
+      return !sub || !!(sub.key && Subtitles.isTextSub(sub));
+    }
+
     // Embedded text subtitle that LG's player can draw (a TV, not a Multi-view tile, and it worked before).
     canNativeSub(s) {
       return NATIVE_SUBS && !this.tile && !this.noNativeSubs && !!s && !s.key && Subtitles.isTextSub(s);
     }
 
-    async load(startAt) {
+    // `paused` keeps the video paused after the reload; by default it is the state before the reload
+    // (read before destroyStream(), which resets it), so a paused video stays paused.
+    async load(startAt, { paused = this.video.paused } = {}) {
       this.destroyStream();
       this.overlay.clear();
 
+      this.chooseVersion();
       // Tell the server which tracks we want; the transcoder uses this selection.
       try {
         await this.plex.selectStreams(this.part.id, { audioStreamID: this.audioId ?? undefined, subtitleStreamID: this.subId ?? 0 });
@@ -282,6 +370,7 @@
 
       const q = this.quality;
       const direct = q === 'direct' && !this.forceHls ? this.canDirectPlay() : 'quality setting';
+      const local = direct !== true && q === 'direct' && !this.forceHls && this.canLocalAudio();
       const sub = this.sub;
 
       if (direct === true) {
@@ -293,22 +382,35 @@
         this.watchdog = setTimeout(() => {
           if (this.mode === 'direct' && this.video.readyState < 2) this.fallbackToHls('direct play timed out');
         }, 20000);
+      } else if (local) {
+        this.mode = 'local';
+        this.subMode = 'none';
+        try {
+          await this.startLocal(startAt);
+        } catch (e) {
+          return this.fallbackToHls(`local audio failed: ${e?.message || e}`, paused);
+        }
+        this.watchdog = setTimeout(() => {
+          if (this.mode === 'local' && this.video.readyState < 2) this.fallbackToHls('local audio timed out');
+        }, 20000);
+        sofa.log('local audio', { reason: direct, codec: this.audio?.codec, quality: q });
       } else {
         this.mode = 'hls';
         let subMode = 'none';
         if (sub && !(sub.key && Subtitles.isTextSub(sub))) subMode = Subtitles.isTextSub(sub) && !this.burnSubs ? 'auto' : 'burn';
         this.subMode = subMode;
         await this.startHls(startAt, subMode);
+        if (this.stopped) return;
         sofa.log('hls', { reason: direct, quality: q, subMode });
       }
 
       if (sub && sub.key && Subtitles.isTextSub(sub)) this.loadExternalSub(sub);
-      this.statusEl.replaceChildren(this.mode === 'direct' ? pill('Direct Play', 'ok') : pill('Converted'));
+      this.statusEl.replaceChildren(this.mode === 'direct' ? pill('Direct Play', 'ok') : this.mode === 'local' ? pill('Direct Play · sound converted here', 'ok') : pill('Converted'));
       // Multi-view tiles stay unmuted at volume 0: Chromium pauses muted media in a hidden window.
       this.video.volume = this.tile ? (this.tileVolume ?? 0) : (this.settings.volume ?? 1);
       this.volume.value = this.video.volume;
       this.applyBoost();
-      this.video.play().catch(() => {});
+      if (!paused) this.video.play().catch(() => {});
       this.startTimers();
       this.updateUi();
     }
@@ -319,7 +421,7 @@
       const p = {
         hasMDE: 1,
         path: `/library/metadata/${this.meta.ratingKey}`,
-        mediaIndex: 0, partIndex: 0,
+        mediaIndex: this.versionIndex || 0, partIndex: 0,
         protocol: 'hls', fastSeek: 1, copyts: 1,
         directPlay: 0, directStream: 1, directStreamAudio: boost > 100 ? 0 : 1,
         offset: Math.floor(offset),
@@ -351,6 +453,8 @@
       } catch (e) {
         sofa.log('decision failed', String(e));
       }
+      const stop = this.plex.termination(decision);
+      if (stop) return this.serverStopped(stop, 'decision');
       // Embedded text subtitles come as a separate file only when Plex chooses "sidecar".
       // With any other delivery that request never answers, so burn them into the video at once instead of waiting.
       if (subMode === 'auto' && this.decisionSub && this.decisionSub.location !== 'sidecar') {
@@ -374,6 +478,7 @@
       // segments before the offset are empty, so playback must start at the offset.
       const hls = new Hls({ maxBufferLength: 60, backBufferLength: 60, enableWebVTT: true, renderTextTracksNatively: false, startPosition: this.offset });
       this.hls = hls;
+      this.stats.attach(hls);
       this.hlsRecovered = false;
       hls.on(Hls.Events.ERROR, (_e, data) => this.onHlsError(data));
       hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, (_e, d) => {
@@ -384,6 +489,20 @@
       hls.attachMedia(this.video);
 
       if (subMode === 'auto') this.loadSidecarSub(params);
+    }
+
+    // Direct Play with the sound converted here: the main process reads the original file from the server,
+    // copies the video, converts the sound to AAC and serves the result on 127.0.0.1. Media time stays absolute.
+    async startLocal(t) {
+      this.offset = Math.floor(t);
+      const r = await sofa.localStart({
+        url: this.plex.url(this.part.key, { 'X-Plex-Token': this.plex.server.token }),
+        offset: this.offset,
+        audioIndex: this.audio?.index,
+        channels: this.audio?.channels
+      });
+      this.localId = r.id;
+      this.video.src = r.url;
     }
 
     // Embedded text subtitles: ask the transcoder for them as a separate file.
@@ -431,21 +550,51 @@
 
     onHlsError(data) {
       sofa.log('hls error', { type: data.type, details: data.details, fatal: data.fatal, code: data.response?.code, sn: data.frag?.sn, reason: data.reason, error: String(data.error?.message || '') });
+      const code = data.response?.code;
+      this.stats.error([data.details, code && `HTTP ${code}`, data.frag?.sn != null && `segment #${data.frag.sn}`, data.fatal && 'fatal'].filter(Boolean).join(' · '), code);
       if (!data.fatal) return;
+      if (this.stopped) return;
       if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !this.hlsRecovered) {
         this.hlsRecovered = true;
         this.hls.recoverMediaError();
         return;
       }
-      // A 404 means the server ended the session (e.g. a long pause or a network break).
-      // Start a new session at the same position; at most twice per minute, so a real error still shows.
+      // A 404 means the server ended the session (e.g. a long pause or a network break, or the owner stopped it).
+      // First ask the server with one timeline report: when its answer has a stop, show it and do not restart.
+      // Else start a new session at the same position; at most twice per minute, so a real error still shows.
       if (data.response?.code === 404 && data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+        if (this.stopCheck) return;
         const now = Date.now();
         this.restarts = (this.restarts || []).filter(t => now - t < 60000);
         if (this.restarts.length < 2) {
           this.restarts.push(now);
-          sofa.log('hls session gone, restarting at', Math.round(this.time()));
-          return this.seekTo(this.time() + 0.01, { restart: true });
+          const id = this.playbackId, session = this.transcodeSession;
+          this.stopCheck = true;
+          Promise.resolve(this.report(this.video.paused ? 'paused' : 'playing', { timeout: 5000, from: '404' })).then((stop) => {
+            this.stopCheck = false;
+            if (stop || this.stopped || !this.meta || id !== this.playbackId || session !== this.transcodeSession) return;
+            this.stats.restart();
+            sofa.log('hls session gone, restarting at', Math.round(this.time()));
+            this.seekTo(this.time() + 0.01, { restart: true });
+          });
+          return;
+        }
+      }
+      // A segment the transcoder sent without media ("Found no media") stays broken in this session.
+      // Start a new session at the same position; if the same segment breaks again, start just after it.
+      // Shares the restart limit with the 404 case above.
+      if (data.details === Hls.ErrorDetails.FRAG_PARSING_ERROR) {
+        const now = Date.now();
+        this.restarts = (this.restarts || []).filter(t => now - t < 60000);
+        if (this.restarts.length < 2) {
+          this.restarts.push(now);
+          this.stats.restart();
+          const f = data.frag;
+          const again = f && this.parseRestartAt != null && Math.abs(this.parseRestartAt - f.start) < 0.5;
+          const t = again ? f.end + 0.1 : this.time() + 0.01;
+          this.parseRestartAt = f ? f.start : null;
+          sofa.log('hls parse error, restarting at', Math.round(t), { sn: f?.sn, start: f?.start, end: f?.end, skip: !!again });
+          return this.seekTo(t, { restart: true });
         }
       }
       if (data.response?.code === 400 || data.response?.code === 403) {
@@ -459,27 +608,47 @@
       const err = this.video.error;
       if (!err || !this.meta) return;
       if (this.mode === 'direct') return this.fallbackToHls(`direct play error ${err.code}`);
-      if (this.nativeHls) return this.onHlsError({ type: 'networkError', details: `video error ${err.code}`, fatal: true, response: { code: 404 } });
+      if (this.mode === 'local') return this.fallbackToHls(`local audio error ${err.code}${err.message ? `: ${err.message}` : ''}`);
+      const text = `video error ${err.code}${err.message ? `: ${err.message}` : ''}`;
+      // The TV player gives no HTTP code; the 404 below only selects the restart, so the stats keep the video error.
+      if (this.nativeHls) { this.onHlsError({ type: 'networkError', details: `video error ${err.code}`, fatal: true, response: { code: 404 } }); return this.stats.error(text); }
+      this.stats.error(text);
       if (!this.hls) this.fail(new Error(`Video error ${err.code}: ${err.message || ''}`));
     }
 
-    fallbackToHls(reason) {
+    fallbackToHls(reason, paused) {
       sofa.log('fallback to hls:', reason);
+      this.stats.error(`fallback to converted: ${reason}`);
       toast('This file cannot play directly. Switching to a converted stream.');
-      const t = this.video.currentTime || 0;
+      const t = this.time();
       this.forceHls = true;
-      this.load(t);
+      this.load(t, { paused });
     }
 
-    fail(err) {
+    fail(err, title = 'Playback failed') {
       sofa.log('player error', String(err?.message || err));
+      this.stats.error(`playback failed: ${err?.message || err}`);
       this.spinner.classList.remove('on');
       this.errorBox.replaceChildren(
-        h('div.err-title', 'Playback failed'),
+        h('div.err-title', title),
         h('div.err-msg', err?.message || String(err)),
         h('button.btn', { onclick: () => this.exit() }, 'Back')
       );
       this.errorBox.classList.add('on');
+    }
+
+    // The server owner stopped this stream on purpose: end it, stop the timers and show the server's reason.
+    // No restart follows; the next video starts clean (play() resets `stopped`).
+    serverStopped(stop, from) {
+      if (this.stopped || !this.meta) return;
+      this.stopped = true;
+      const text = stop.text || 'The server stopped this stream.';
+      sofa.log('server stopped the stream', { from, code: stop.code, text: stop.text });
+      this.stats.error(`server stopped: ${text}`);
+      clearInterval(this.timer);
+      this.timer = null;
+      this.destroyStream();
+      this.fail(new Error(text), 'Stopped by the server');
     }
 
     // LG's id for the media pipeline that plays our <video> (needed for luna://com.webos.media calls).
@@ -527,6 +696,10 @@
         this.nativeHls = false;
         this.stopTranscode();
       }
+      if (this.localId) {
+        sofa.localStop(this.localId);
+        this.localId = null;
+      }
       this.liveCueCount = 0;
       this.video.removeAttribute('src');
       this.video.load();
@@ -544,6 +717,11 @@
       // Pending async work (e.g. loadSidecarSub) compares session ids; clearing it makes that work stop.
       this.transcodeSession = null;
       this.overlay?.stop();
+      clearTimeout(this.holdTimer);
+      clearTimeout(this.holdBarTimer);
+      this.hold = null;
+      this.holdTarget = null;
+      this.holdBar.classList.remove('on');
       this.forceHls = false;
       this.burnSubs = false;
     }
@@ -558,9 +736,8 @@
 
     exit() {
       const meta = this.meta;
-      clearTimeout(this.scrubTimer);
-      this.scrubTo = null;
       this.closePop();
+      this.stats.off();
       this.stopInternal();
       this.meta = null;
       if (this.tile) return;
@@ -572,8 +749,8 @@
     }
 
     // ---------- time & seeking ----------
-    // Media time is absolute in both modes; before an HLS stream starts, report its start offset.
-    time() { return this.video.currentTime || (this.mode === 'hls' ? this.offset : 0); }
+    // Media time is absolute in all modes; before an HLS or local stream starts, report its start offset.
+    time() { return this.video.currentTime || (this.mode === 'hls' || this.mode === 'local' ? this.offset : 0); }
 
     posFromEvent(e) {
       const r = this.seek.getBoundingClientRect();
@@ -581,6 +758,51 @@
     }
 
     seekBy(sec) { this.seekTo(this.time() + sec); }
+
+    // Left/right keys: a press skips the step from the settings; a held key skips again at most every 0.2 s,
+    // ×2 after 2 s, ×4 after 4 s, ×8 after 6 s. A converted stream restarts at each seek, so there the
+    // target waits in holdTarget and the seek happens once, at the release (keyup, or 1 s without a keydown).
+    holdSkip(e, dir) {
+      const now = e.timeStamp, h = this.hold;
+      const base = dir > 0 ? this.skipForward : this.skipBack;
+      let step = base, repeat = false;
+      if (!h || h.key !== e.key || now - h.last > 1000) {
+        this.hold = { key: e.key, down: now, last: now, step: now };
+      } else {
+        h.last = now;
+        if (now - h.step >= 200) {
+          h.step = now;
+          const held = now - h.down;
+          step = base * (held < 2000 ? 1 : held < 4000 ? 2 : held < 6000 ? 4 : 8);
+          repeat = true;
+        } else step = 0;
+      }
+      clearTimeout(this.holdTimer);
+      this.holdTimer = setTimeout(() => this.endHold(), 1000);
+      if (!step) return;
+      const t = Math.max(0, Math.min(this.duration - 1, (this.holdTarget ?? this.time()) + dir * step));
+      if (this.mode === 'hls' || this.mode === 'local') this.holdTarget = t; else this.seekTo(t);
+      // A TV keeps the controls hidden while seeking; the slim bar shows where a hold is.
+      if (repeat && sofa.tv && !this.root.classList.contains('show-ui')) {
+        this.holdBar.classList.add('on');
+        clearTimeout(this.holdBarTimer);
+        this.holdBarTimer = setTimeout(() => this.holdBar.classList.remove('on'), 2000);
+      }
+      this.updateUi();
+    }
+
+    // Returns whether a waiting target was sought; `play` also starts a paused video there.
+    endHold({ play = false } = {}) {
+      clearTimeout(this.holdTimer);
+      this.hold = null;
+      if (this.holdTarget == null) return false;
+      const t = this.holdTarget;
+      this.holdTarget = null;
+      this.seekTo(t, { play });
+      this.updateUi();
+      return true;
+    }
+
     get skipBack() { return this.settings.skipBack || 10; }
     get skipForward() { return this.settings.skipForward || 30; }
 
@@ -588,35 +810,20 @@
     // A paused video stays paused unless `play` is set.
     seekTo(t, { restart = false, play = false } = {}) {
       t = Math.max(0, Math.min(this.duration - 1, t));
-      const resume = play || !this.video.paused;
       const jump = () => { this.video.currentTime = t; if (play) this.video.play().catch(() => {}); };
       if (this.mode === 'direct') return jump();
       const b = this.video.buffered;
-      for (let i = 0; !restart && i < b.length; i++) {
+      // A local stream has no byte ranges, so Chromium seeks only to its start: each seek starts a new converter.
+      for (let i = 0; !restart && this.mode !== 'local' && i < b.length; i++) {
         if (t >= b.start(i) && t <= b.end(i)) return jump();
       }
-      // Outside the buffer: restart the transcode at the new position.
+      // Outside the buffer: restart the transcode (or the local converter) at the new position.
+      // A paused video stays paused; read it first, because destroyStream() resets `paused` to true.
+      const paused = this.video.paused && !play;
       this.spinner.classList.add('on');
+      if (!restart) this.stats.expectWait();
       this.destroyStream();
-      this.startHls(t, this.subMode).then(() => { if (resume) this.video.play().catch(() => {}); }).catch(e => this.fail(e));
-    }
-
-    // TV seek bar: the arrows move a preview position; the seek happens once the presses stop,
-    // so holding an arrow does not restart a transcode on every step.
-    scrub(sec) {
-      this.scrubTo = Math.max(0, Math.min(this.duration - 1, (this.scrubTo ?? this.time()) + sec));
-      this.updateUi();
-      clearTimeout(this.scrubTimer);
-      this.scrubTimer = setTimeout(() => this.commitScrub(), 700);
-    }
-
-    commitScrub({ play = false } = {}) {
-      clearTimeout(this.scrubTimer);
-      const t = this.scrubTo;
-      this.scrubTo = null;
-      if (t == null) return false;
-      this.seekTo(t, { play });
-      return true;
+      (this.mode === 'local' ? this.startLocal(t) : this.startHls(t, this.subMode)).then(() => { if (!paused) this.video.play().catch(() => {}); }).catch(e => this.fail(e));
     }
 
     togglePlay() {
@@ -632,19 +839,30 @@
       this.timer = setInterval(() => {
         this.report(this.video.paused ? 'paused' : 'playing');
         if (this.mode === 'hls' && this.transcodeSession && ++tick % 3 === 0) {
-          this.plex.get('/video/:/transcode/universal/ping', { session: this.transcodeSession }).catch(() => {});
+          this.plex.get('/video/:/transcode/universal/ping', { session: this.transcodeSession })
+            .then(() => this.stats.ping(200), (e) => this.stats.ping(e?.status || 0));
         }
       }, 10000);
     }
 
-    report(state) {
+    // Resolves with the server's stop when the answer has one (then the stop screen shows), else null.
+    report(state, { timeout, from = 'timeline' } = {}) {
       if (!this.meta || !this.plex.server) return;
       const t = this.time();
-      this.plex.timeline({ ratingKey: this.meta.ratingKey, state, time: t * 1000, duration: this.duration * 1000, sessionId: this.playbackId });
+      const id = this.playbackId;
+      const req = this.plex.timeline({ ratingKey: this.meta.ratingKey, state, time: t * 1000, duration: this.duration * 1000, sessionId: this.playbackId, timeout });
       if (!this.scrobbled && this.duration && t / this.duration > 0.9) {
         this.scrobbled = true;
         this.plex.scrobble(this.meta.ratingKey).catch(() => {});
       }
+      // The answer to the exit report would show a stop screen on the next screen.
+      if (state === 'stopped') return req;
+      return Promise.resolve(req).then((r) => {
+        const stop = this.plex.termination(r?.body?.MediaContainer);
+        if (!stop || !this.meta || id !== this.playbackId) return null;
+        this.serverStopped(stop, from);
+        return stop;
+      }, () => null);
     }
 
     // ---------- markers, skip, next ----------
@@ -804,7 +1022,8 @@
         this.root.classList.add('tracks-open');
       } else if (kind === 'quality') {
         body = h('div.qmenu', h('div.eyebrow', 'Quality'),
-          QUALITY.map(q => item('t-item', q.id === this.quality, q.label, null, () => this.changeQuality(q.id))));
+          QUALITY.map(q => item('t-item', q.id === this.quality, q.label, null, () => this.changeQuality(q.id))),
+          item('t-item', this.stats.isOn, 'Playback stats', 'Buffer, segments, errors (D)', () => this.toggleStats()));
       } else {
         const season = (this.leaves || []).filter(l => l.parentRatingKey === this.meta.parentRatingKey);
         body = h('div.eps-panel', h('div.eyebrow', this.meta.parentTitle || 'Episodes'),
@@ -852,6 +1071,13 @@
       if (sofa.tv) return this.load(this.time());
       this.applyBoost();
       this.updateUi();
+    }
+
+    // Playback stats box (settings.debugOverlay): key D or Quality → Playback stats. The choice stays after a restart.
+    toggleStats() {
+      const on = !this.stats.isOn;
+      this.app.saveSettings({ debugOverlay: on });
+      if (on) this.stats.on(); else this.stats.off();
     }
 
     togglePip() {
@@ -908,7 +1134,8 @@
 
     // ---------- UI ----------
     updateUi() {
-      const t = this.scrubTo ?? this.time();
+      // During a hold on a converted stream, show the target, not the old position.
+      const t = this.holdTarget ?? this.time();
       const d = this.duration || 1;
       // Icons are rebuilt only when their state changes.
       const state = `${this.video.paused}|${this.video.muted || this.video.volume === 0}|${this.mode}|${this.quality}|${this.settings.audioBoost}`;
@@ -920,7 +1147,7 @@
         this.playBtn.replaceChildren(icon(this.video.paused ? 'play' : 'pause', { size: 20 }));
         this.muteBtn.replaceChildren(icon(this.video.muted || this.video.volume === 0 ? 'volume-x' : 'volume-2', { size: 20 }));
         // A Direct Play preference that fell back to a converted stream plays at original quality.
-        const label = this.mode === 'direct' ? 'Direct Play' : this.quality === 'direct' ? 'Original' : QUALITY.find(q => q.id === this.quality)?.short;
+        const label = this.mode === 'direct' || this.mode === 'local' ? 'Direct Play' : this.quality === 'direct' ? 'Original' : QUALITY.find(q => q.id === this.quality)?.short;
         this.qualBtn.replaceChildren(icon('gauge', { size: 16 }), label || 'Quality');
       }
       this.timeEl.textContent = `${fmtTime(t)} / ${fmtTime(d)}`;
@@ -930,6 +1157,8 @@
         this.seekHover.textContent = fmtTime(t);
         this.seekHover.style.left = `${(t / d) * 100}%`;
       }
+      this.holdTime.textContent = this.timeEl.textContent;
+      this.holdFill.style.width = this.seekFill.style.width;
       const b = this.video.buffered;
       this.seekBuf.style.width = b.length ? `${(b.end(b.length - 1) / d) * 100}%` : '0';
       this.ccBtn.classList.toggle('on', this.subId != null);
@@ -951,15 +1180,15 @@
       const k = e.key.toLowerCase();
       // TV remote: with the controls visible the arrows move the focus (tvnav.js). With them hidden,
       // OK plays/pauses (or skips), left/right seek and up/down show the controls.
-      // On the seek bar left/right scrub and OK plays/pauses at the chosen spot.
+      // On the seek bar left/right scrub (held: faster) and OK plays at the chosen spot or plays/pauses.
       if (sofa.tv) {
         const popOn = this.pop.classList.contains('on');
         const shown = this.root.classList.contains('show-ui') || popOn;
         if (shown && e.target === this.seek && ['arrowleft', 'arrowright', 'enter'].includes(k)) {
           e.preventDefault();
           this.poke();
-          if (k === 'enter') { if (!this.commitScrub({ play: true })) this.togglePlay(); }
-          else this.scrub(k === 'arrowleft' ? -this.skipBack : this.skipForward);
+          if (k === 'enter') { if (!this.endHold({ play: true })) this.togglePlay(); }
+          else this.holdSkip(e, k === 'arrowleft' ? -1 : 1);
           return;
         }
         // OK with nothing focused in the controls (e.g. right after pausing) plays/pauses and lands on Play.
@@ -973,11 +1202,11 @@
       }
       const map = {
         ' ': () => this.togglePlay(), k: () => this.togglePlay(),
-        arrowleft: () => this.seekBy(-this.skipBack), arrowright: () => this.seekBy(this.skipForward),
+        arrowleft: () => this.holdSkip(e, -1), arrowright: () => this.holdSkip(e, 1),
         arrowup: () => { this.video.volume = Math.min(1, this.video.volume + 0.05); },
         arrowdown: () => { this.video.volume = Math.max(0, this.video.volume - 0.05); },
         f: () => sofa.fullscreen(), m: () => { this.video.muted = !this.video.muted; },
-        n: () => this.playNext(), s: () => this.doSkip(),
+        n: () => this.playNext(), s: () => this.doSkip(), d: () => this.toggleStats(),
         escape: () => {
           if (this.pop.classList.contains('on')) return this.closePop();
           if (!sofa.tv && window.innerHeight === screen.height && window.innerWidth === screen.width) sofa.fullscreen(false);

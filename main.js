@@ -136,6 +136,19 @@ function redact(url) {
   return String(url).replace(/(X-Plex-Token=)[^&]+/gi, '$1***');
 }
 
+// Local sound conversion (E-AC3): a bundled FFmpeg, see local-audio.js.
+const localAudio = require('./local-audio');
+localAudio.init({
+  ffmpeg: app.isPackaged
+    ? path.join(process.resourcesPath, 'ffmpeg', process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg')
+    : path.join(__dirname, 'vendor', 'ffmpeg', `${process.platform}-${process.arch}`, process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg'),
+  log
+});
+ipcMain.on('local:can', (e) => { e.returnValue = localAudio.available(); });
+ipcMain.handle('local:start', (_e, req) => localAudio.start(req));
+ipcMain.handle('local:stop', (_e, id) => localAudio.stop(id));
+app.on('before-quit', () => localAudio.stopAll());
+
 function createWindow() {
   const win = new BrowserWindow({
     width: 1400,
@@ -157,7 +170,7 @@ function createWindow() {
   win.webContents.on('console-message', (e) => {
     if (e.level === 'error' || e.level === 'warning') log('[console]', e.level, e.message);
   });
-  win.webContents.on('render-process-gone', (_e, d) => log('renderer gone', d));
+  win.webContents.on('render-process-gone', (_e, d) => { log('renderer gone', d); localAudio.stopAll(); });
   // F11 fullscreen, Ctrl+Shift+I devtools
   win.webContents.on('before-input-event', (_e, input) => {
     if (input.type !== 'keyDown') return;

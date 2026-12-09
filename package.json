@@ -1,7 +1,7 @@
 {
   "name": "buffer-zone",
   "productName": "Buffer Zone",
-  "version": "0.2.9",
+  "version": "0.2.15",
   "description": "Clean desktop player for a friend's Plex server",
   "main": "main.js",
   "private": true,
@@ -9,7 +9,9 @@
   "scripts": {
     "start": "electron .",
     "dist": "electron-builder --win nsis portable --publish never",
-    "build:all": "node scripts/build-all.js"
+    "dist:mac": "bash scripts/build-ffmpeg-mac.sh && electron-builder --mac dmg --arm64 --publish never",
+    "build:all": "node scripts/build-all.js",
+    "ffmpeg": "node scripts/get-ffmpeg.js"
   },
   "build": {
     "appId": "com.dkrb56.bufferzone",
@@ -27,6 +29,7 @@
     "files": [
       "main.js",
       "preload.js",
+      "local-audio.js",
       "renderer/**/*",
       "build/icon.png"
     ],
@@ -38,7 +41,42 @@
         "nsis",
         "portable"
       ],
-      "icon": "build/icon.png"
+      "icon": "build/icon.png",
+      "extraResources": [
+        {
+          "from": "vendor/ffmpeg/win32-x64",
+          "to": "ffmpeg",
+          "filter": [
+            "ffmpeg.exe",
+            "LICENSE.txt"
+          ]
+        }
+      ]
+    },
+    "mac": {
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64"
+          ]
+        }
+      ],
+      "icon": "build/icon-512.png",
+      "category": "public.app-category.entertainment",
+      "identity": "-",
+      "hardenedRuntime": false,
+      "extraResources": [
+        {
+          "from": "vendor/ffmpeg/darwin-arm64",
+          "to": "ffmpeg",
+          "filter": [
+            "ffmpeg",
+            "LICENSE.txt",
+            "SOURCE.txt"
+          ]
+        }
+      ]
     },
     "portable": {
       "artifactName": "BufferZone-${version}-portable.exe"
@@ -52,6 +90,9 @@
       "createStartMenuShortcut": true,
       "shortcutName": "Buffer Zone",
       "license": "LICENSE"
+    },
+    "dmg": {
+      "artifactName": "BufferZone-${version}-mac.${ext}"
     },
     "publish": [
       {

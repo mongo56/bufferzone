@@ -68,6 +68,9 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -107,6 +110,21 @@ fun PlayerScreen(req: PlayRequest) {
     LaunchedEffect(current) { pb.play(current) }
 
     var controls by remember { mutableStateOf(true) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        var stopped = false
+        val obs = LifecycleEventObserver { _, e ->
+            if (e == Lifecycle.Event.ON_STOP) {
+                stopped = true
+                pb.player.pause()
+            } else if (e == Lifecycle.Event.ON_START && stopped) {
+                stopped = false
+                controls = true
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(obs)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+    }
     var lastInput by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var pop by remember { mutableStateOf<String?>(null) }
     var nextCancelled by remember(current) { mutableStateOf(false) }
@@ -116,6 +134,13 @@ fun PlayerScreen(req: PlayRequest) {
     val playFr = remember { FocusRequester() }
     val nextFr = remember { FocusRequester() }
     val errFr = remember { FocusRequester() }
+    val hold = remember { HoldSkip() }
+    var holdBar by remember { mutableStateOf(false) }
+    // The hold bar shows while right/left is held with hidden controls, and hides 2 s after the last step.
+    LaunchedEffect(hold.lastStep) {
+        if (hold.lastStep == 0L) return@LaunchedEffect
+        holdBar = true; delay(2000); holdBar = false
+    }
 
     fun exit() { App.playback = null; App.dataVersion++ }
     fun playNext() {
@@ -199,8 +224,12 @@ fun PlayerScreen(req: PlayRequest) {
                 // Controls hidden: OK plays/pauses (or skips), left/right seek, up/down show the controls.
                 when (code) {
                     AKey.KEYCODE_DPAD_CENTER, AKey.KEYCODE_ENTER -> { if (skipTarget != null) doSkip() else { pb.togglePlay(); controls = true }; true }
-                    AKey.KEYCODE_DPAD_LEFT -> { pb.seekBy(-App.store.skipBack.toDouble()); true }
-                    AKey.KEYCODE_DPAD_RIGHT -> { pb.seekBy(App.store.skipForward.toDouble()); true }
+                    AKey.KEYCODE_DPAD_LEFT, AKey.KEYCODE_DPAD_RIGHT -> {
+                        val fwd = code == AKey.KEYCODE_DPAD_RIGHT
+                        val s = hold.step(ev.nativeKeyEvent, (if (fwd) App.store.skipForward else App.store.skipBack).toDouble())
+                        if (s > 0) pb.seekBy(if (fwd) s else -s)
+                        true
+                    }
                     AKey.KEYCODE_DPAD_UP, AKey.KEYCODE_DPAD_DOWN -> { controls = true; true }
                     else -> false
                 }
@@ -252,12 +281,14 @@ fun PlayerScreen(req: PlayRequest) {
             }
         }
 
+        if (holdBar && !controls && pb.error == null) HoldBar(pb, Modifier.align(Alignment.BottomStart))
+
         if (controls && pb.error == null) Controls(pb, playFr, onPop = { pop = it }, onBack = { exit() }, onNext = { playNext() }, onInput = { lastInput = System.currentTimeMillis() },
             onHide = { controls = false; runCatching { rootFr.requestFocus() } })
 
         pb.error?.let { msg ->
             Column(Modifier.fillMaxSize().background(Color(0xD9000000)), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically)) {
-                T("Playback failed", 22.sp, FontWeight.SemiBold)
+                T(pb.errorTitle, 22.sp, FontWeight.SemiBold)
                 T(msg, 15.sp, color = C.muted)
                 TvButton("Back", { exit() }, focusRequester = errFr)
             }
@@ -324,19 +355,58 @@ private fun PBtn(icon: ImageVector, label: String, fr: FocusRequester? = null, o
     }
 }
 
-/** Focusable seek bar: left/right move 10 s while it has focus, up hides the controls. Intro and credits show in blue. */
+/**
+ * Held right/left: the first press skips one normal step; while the key is held, one step every 200 ms,
+ * and the step doubles every 2 s of holding, up to 8 times. Time comes from the key events, not from the
+ * repeat count, because remotes repeat at different rates. A new press or another key starts again.
+ */
+private class HoldSkip {
+    private var code = 0
+    private var last = 0L
+    /** Event time of the last step of a hold (not of a first press); the hold bar watches it. */
+    var lastStep by mutableLongStateOf(0L)
+        private set
+
+    /** Seconds to skip for this key down, or 0.0 when this repeat applies no step. */
+    fun step(ev: AKey, base: Double): Double {
+        if (ev.repeatCount == 0 || ev.keyCode != code) { code = ev.keyCode; last = ev.eventTime; return base }
+        if (ev.eventTime - last < 200) return 0.0
+        last = ev.eventTime
+        lastStep = ev.eventTime
+        val held = ev.eventTime - ev.downTime
+        return base * when { held < 2000 -> 1; held < 4000 -> 2; held < 6000 -> 4; else -> 8 }
+    }
+}
+
+/** Slim bar with the time at the bottom while a hold skips with hidden controls; not focusable. */
+@Composable
+private fun HoldBar(pb: Playback, modifier: Modifier) {
+    val d = pb.duration.coerceAtLeast(1.0)
+    Column(modifier.fillMaxWidth().background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xB3000000)))).padding(start = 40.dp, end = 40.dp, top = 24.dp, bottom = 20.dp)) {
+        T("${fmtTime(pb.position)} / ${fmtTime(pb.duration)}", 14.sp, color = Color(0xFFE4E4EA))
+        Box(Modifier.padding(top = 8.dp).fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)).background(Color(0x33FFFFFF))) {
+            Box(Modifier.fillMaxWidth((pb.position / d).toFloat().coerceIn(0f, 1f)).fillMaxHeight().background(C.accent))
+        }
+    }
+}
+
+/** Focusable seek bar: left/right move 10 s while it has focus (faster while held), up hides the controls. Intro and credits show in blue. */
 @Composable
 private fun SeekBar(pb: Playback, onInput: () -> Unit, onHide: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
+    val hold = remember { HoldSkip() }
     val d = pb.duration.coerceAtLeast(1.0)
     Box(
         Modifier.fillMaxWidth().height(24.dp).focusable(interactionSource = interaction)
             .onKeyEvent { ev ->
                 if (ev.type != KeyEventType.KeyDown) return@onKeyEvent false
                 when (ev.key.nativeKeyCode) {
-                    AKey.KEYCODE_DPAD_LEFT -> { pb.seekBy(-10.0); onInput(); true }
-                    AKey.KEYCODE_DPAD_RIGHT -> { pb.seekBy(10.0); onInput(); true }
+                    AKey.KEYCODE_DPAD_LEFT, AKey.KEYCODE_DPAD_RIGHT -> {
+                        val s = hold.step(ev.nativeKeyEvent, 10.0)
+                        if (s > 0) pb.seekBy(if (ev.key.nativeKeyCode == AKey.KEYCODE_DPAD_RIGHT) s else -s)
+                        onInput(); true
+                    }
                     AKey.KEYCODE_DPAD_CENTER, AKey.KEYCODE_ENTER -> { pb.togglePlay(); true }
                     AKey.KEYCODE_DPAD_UP -> { onHide(); true }
                     else -> false

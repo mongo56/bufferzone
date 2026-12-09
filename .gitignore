@@ -1,6 +1,7 @@
 node_modules/
 *.log
 dist/
+vendor/
 android/.gradle/
 android/.kotlin/
 android/build/
@@ -9,3 +10,13 @@ android/local.properties
 webos/build/
 webos/node_modules/
 .claude/
+# Dispatch: the project notes go into git (setting "Project notes in git"); the rest of .claude stays on this computer
+!.claude/
+.claude/*
+!.claude/memory.md
+!.claude/mistakes.md
+!.claude/agents-override.md
+!.claude/triage.md
+!.claude/settings.json
+# Dispatch: the task files live on the branch dispatch/tasks, Dispatch commits them there
+.dispatch/

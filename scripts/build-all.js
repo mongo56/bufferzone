@@ -15,6 +15,7 @@ const JDK = process.env.JAVA_HOME || 'C:\\Program Files\\Android\\Android Studio
 const run = (cmd, cwd, env) => execSync(cmd, { cwd, stdio: 'inherit', env: { ...process.env, ...env } });
 
 console.log(`\n== Buffer Zone ${VERSION}: Windows`);
+run('node scripts/get-ffmpeg.js', ROOT);   // FFmpeg for the local sound conversion (local-audio.js)
 run('npx electron-builder --win nsis portable --publish never', ROOT);
 
 console.log('\n== Android TV');
