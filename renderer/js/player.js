@@ -304,6 +304,20 @@
       }
     }
 
+    // The same sound in a format that this device plays, when it cannot play `a` (for example AC3 next to DTS),
+    // so the file plays directly. Only surround sound in the same known language: a stereo or mono track next to
+    // the main one is often a commentary, and its title does not always say so.
+    playableTwin(a) {
+      const plays = (x) => DIRECT_AUDIO.includes(String(x.codec).toLowerCase());
+      if (!a || plays(a) || this.quality !== 'direct' || !langOf(a) || (a.channels || 0) <= 2) return null;
+      const def = this.audioStreams.find(x => x.default) || this.audioStreams[0];
+      const twin = this.audioStreams.find(x => x !== a && plays(x) && langOf(x) === langOf(a) && (x.channels || 0) >= Math.min(a.channels, 6) &&
+        !/comment|descri|\bAD\b/i.test(`${x.title || ''} ${x.displayTitle || ''}`) &&
+        (x === def || this.canNativeAudio()));   // only a TV switches to a track that is not the default one
+      if (twin) sofa.log('audio: playable track instead of', a.codec, { from: a.id, to: twin.id, codec: twin.codec });
+      return twin || null;
+    }
+
     pickTracks() {
       const s = this.settings;
       const pref = (this.isEpisode && s.seriesPrefs[this.meta.grandparentRatingKey]) || {};
@@ -312,7 +326,7 @@
         this.audioStreams.find(a => langOf(a) === audioLang) ||
         this.audioStreams.find(a => a.selected) ||
         this.audioStreams[0];
-      this.audioId = audio?.id ?? null;
+      this.audioId = (this.playableTwin(audio) || audio)?.id ?? null;
 
       let sub = null;
       if (pref.subtitleLang === 'off') sub = null;
