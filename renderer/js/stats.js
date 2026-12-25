@@ -108,8 +108,9 @@
 
       const srv = p.plex.server;
       const conn = !srv ? 'no server' : srv.relay ? 'Plex relay' : srv.local ? 'local network' : 'direct internet';
+      const kind = p.plex.kind === 'jellyfin' ? 'Jellyfin' : 'Plex';
       const engine = p.mode === 'direct' ? 'direct file' : p.nativeHls ? 'TV player' : `hls.js ${window.Hls ? Hls.version : ''}`;
-      set('Server', [conn, p.mode === 'hls' && p.transcodeSession ? `session ${p.transcodeSession.slice(0, 6)}` : null, engine].filter(Boolean).join(' · '));
+      set('Server', [kind, conn, p.mode === 'hls' && p.transcodeSession ? `session ${p.transcodeSession.slice(0, 6)}` : null, engine].filter(Boolean).join(' · '));
 
       // Video: size and dropped frames.
       let frames = 'frames n/a';

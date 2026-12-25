@@ -16,7 +16,7 @@ label.switch:focus { outline-offset: 4px; border-radius: 12px; }
 .p-btn[title^="Fullscreen"] { display: none; }
 .p-stats { font-size: 17px; max-width: 760px; }   /* readable from the couch: the shim zooms by 1.5 */
 
-/* ---------- sign-in with plex.tv/link ---------- */
+/* ---------- sign-in with a code ---------- */
 .link-url { font-size: 22px; font-weight: 700; color: var(--accent); margin: 4px 0 18px; }
 .link-code { font-size: 64px; font-weight: 800; letter-spacing: .18em; font-variant-numeric: tabular-nums; margin: 0 0 18px; color: var(--text); }
 

@@ -2,7 +2,7 @@
 // Views live in views.js and settings.js; they register on Sofa.views and run with `this` = app.
 (function () {
   const S = window.Sofa;
-  const { Plex, Player, h, toast, icon, btn, pill } = S;
+  const { Plex, Jellyfin, Player, h, toast, icon, btn, pill } = S;
   S.views = S.views || {};
 
   // Content rating -> minimum age. Country prefixes such as "de/12" are removed first.
@@ -27,6 +27,11 @@
     ['Pick libraries', 'Hide the ones you do not use'],
     ['Choose profile', 'Plex Home users on that server']
   ];
+  const JF_STEPS = [
+    ['Find your server', 'The address of your Jellyfin server'],
+    ['Sign in', 'With a code or a password'],
+    ['Pick libraries', 'Hide the ones you do not use']
+  ];
 
   class App {
     constructor() {
@@ -39,21 +44,60 @@
 
     async init() {
       this.settings = await sofa.getSettings();
-      this.plex = new Plex(this.settings.clientId);
+      this.tokens = await this.readTokens();
+      this.makeClient();
       this.player = new Player(this);
       this.multiview = new S.MultiView(this);
       this.palette = new S.Palette(this);
       document.addEventListener('keydown', (e) => this.onKey(e));
       setTimeout(() => this.announceUpdate(), 5000);
+      await this.start();
+    }
 
-      const token = await sofa.getToken();
-      if (!token) return this.onboarding(1);
+    // ---------- the kind of server ----------
+    // this.plex is the client of the server in use, Plex or Jellyfin (settings.backend). Both have the same methods.
+    get isJellyfin() { return this.settings.backend === 'jellyfin'; }
+    makeClient() {
+      if (this.isJellyfin) {
+        const j = this.settings.jellyfin;
+        this.plex = new Jellyfin(this.settings.clientId, j ? { ...j } : null, this.tokens.jellyfin);
+      } else {
+        this.plex = new Plex(this.settings.clientId);
+      }
+    }
+    // The stored token is the Plex token, or JSON with one token per kind of server once Jellyfin is in use.
+    async readTokens() {
+      const raw = await sofa.getToken();
+      if (raw && raw[0] === '{') { try { return JSON.parse(raw); } catch (e) { return {}; } }
+      return raw ? { plex: raw } : {};
+    }
+    async saveToken(kind, token) {
+      if (token) this.tokens[kind] = token; else delete this.tokens[kind];
+      await sofa.setToken(this.tokens.jellyfin ? JSON.stringify(this.tokens) : this.tokens.plex || null);
+    }
+    // Switch between Plex and Jellyfin. The sign-in to the other one stays.
+    async useBackend(kind) {
+      this.linkToken = null;
+      this.saveSettings({ backend: kind });
+      this.sections = [];
+      this.homeUsers = [];
+      this.user = this.profile = this.current = this.onb = null;
+      this.history = [];
+      this.watchlist = this.watchGuids = this.wlMatch = this.wlAdded = this.wlLoading = null;
+      this.makeClient();
+      await this.start();
+    }
+
+    async start() {
+      if (this.isJellyfin) return this.startJellyfin();
+      const token = this.tokens.plex;
+      if (!token) return this.settings.backend ? this.onboarding(1) : this.chooseBackend();
       this.plex.token = this.plex.accountToken = token;
       try {
         this.user = await this.plex.user();
       } catch (e) {
-        if (e.status === 401) { await sofa.setToken(null); return this.onboarding(1); }
-        return this.showMessage('Cannot reach plex.tv', 'Check your internet connection.', () => this.init());
+        if (e.status === 401) { await this.saveToken('plex', null); return this.onboarding(1); }
+        return this.showMessage('Cannot reach plex.tv', 'Check your internet connection.', () => this.start(), this.tokens.jellyfin ? 'jellyfin' : null);
       }
       if (!this.settings.serverId) return this.onboarding(2);
       await this.reconnect();
@@ -104,8 +148,10 @@
       this.main.replaceChildren(...children);
     }
 
-    showMessage(title, msg, retry) {
-      this.bare(h('div.center', h('div.panel', h('h2', title), h('p.muted', msg), retry ? btn('Try again', { kind: 'primary', onclick: retry }) : null)));
+    // `other`: also offer the other kind of server ('plex' or 'jellyfin').
+    showMessage(title, msg, retry, other) {
+      this.bare(h('div.center', h('div.panel', h('h2', title), h('p.muted', msg), retry ? btn('Try again', { kind: 'primary', onclick: retry }) : null,
+        other ? h('div', { style: { marginTop: '12px' } }, btn(other === 'plex' ? 'Use Plex' : 'Use Jellyfin', { onclick: () => this.useBackend(other) })) : null)));
     }
 
     lockup(size) {
@@ -114,8 +160,22 @@
         'Buffer Zone');
     }
 
+    // ---------- first screen: Plex or Jellyfin ----------
+    chooseBackend() {
+      const card = (kind, name, text) => h('button.srv', { style: { width: '100%', textAlign: 'left', color: 'inherit', font: 'inherit' }, onclick: () => this.useBackend(kind) },
+        h('div.srv-icon', icon('server', { size: 20 })), h('div', { style: { flex: 1, minWidth: 0 } }, h('div.srv-name', name), h('div.srv-detail', text)), icon('arrow-right', { size: 18 }));
+      const right = h('div.onb-right',
+        h('h1', 'Which server do you use?'), h('p.onb-help', 'You can use both, and change between them later in Settings.'),
+        card('jellyfin', 'Jellyfin', 'A server at home, or one that you know the address of'),
+        card('plex', 'Plex', 'Your own server, or one that a friend shares with you'));
+      this.bare(h('div.onb', h('div.onb-left', this.lockup(28), h('div.onb-tag', 'A clean player for your movies and series.'),
+        h('div.onb-note', 'Buffer Zone is not affiliated with Plex Inc. or the Jellyfin project.')), right));
+      right.querySelector('.srv').focus();
+    }
+
     // ---------- onboarding ----------
     onboarding(step, state = {}) {
+      if (this.isJellyfin) return this.jfOnboarding(step);
       this.onb = { ...(this.onb || {}), ...state, step };
       const left = h('div.onb-left',
         this.lockup(28),
@@ -158,7 +218,7 @@
           await new Promise(r => setTimeout(r, 2000));
           const t = await this.plex.checkPin(pin.id).catch(() => null);
           if (t && this.linkToken === token) {
-            await sofa.setToken(t);
+            await this.saveToken('plex', t);
             this.plex.token = this.plex.accountToken = t;
             this.user = await this.plex.user();
             return this.onboarding(2);
@@ -181,7 +241,7 @@
           await new Promise(r => setTimeout(r, 2000));
           const token = await this.plex.checkPin(pin.id).catch(() => null);
           if (token) {
-            await sofa.setToken(token);
+            await this.saveToken('plex', token);
             this.plex.token = this.plex.accountToken = token;
             this.user = await this.plex.user();
             return this.onboarding(2);
@@ -239,6 +299,133 @@
       this.onboarding(3);
     }
 
+    // ---------- Jellyfin: address, sign-in, libraries ----------
+    jfOnboarding(step) {
+      this.linkToken = null;   // stops the wait for a code of an earlier screen
+      const left = h('div.onb-left', this.lockup(28), h('div.onb-tag', 'A clean player for your Jellyfin server.'),
+        h('div.steps', JF_STEPS.map(([t, d], i) => {
+          const n = i + 1;
+          const detail = n === 1 && step > 1 && this.jfFound ? this.jfFound.serverName : n === 2 && step > 2 && this.user ? `Signed in as ${this.user.username}` : d;
+          return h('div.step' + (n < step ? '.done' : n === step ? '.cur' : ''), h('div.step-dot', n < step ? icon('check', { size: 14, stroke: 3 }) : String(n)), h('div', h('div.step-t', t), h('div.step-d', detail)));
+        })),
+        h('div.onb-note', 'Buffer Zone is not affiliated with the Jellyfin project.'));
+      const right = h('div.onb-right', h('div.onb-step', `Step ${step} of 3`));
+      this.bare(h('div.onb', left, right));
+      if (step === 1) this.jfAddress(right);
+      else if (step === 2) this.jfSignIn(right);
+      else this.onbLibraries(right);
+    }
+
+    jfField(props) { return h('div.modal.jf-field', h('input.text', { type: 'text', spellcheck: false, autocomplete: 'off', ...props })); }
+
+    jfAddress(right) {
+      const status = h('p.muted');
+      const field = this.jfField({ value: this.settings.jellyfin?.url || '', placeholder: '192.168.1.10' });
+      const input = field.firstChild;
+      const go = async () => {
+        if (!input.value.trim()) { input.focus(); return; }
+        next.disabled = true;
+        status.textContent = 'Looking for the server…';
+        try {
+          this.jfFound = await this.plex.find(input.value);
+          return this.jfOnboarding(2);
+        } catch (e) { status.textContent = `${e.message} Check the address, and that this device may reach the server.`; }
+        next.disabled = false;
+      };
+      const next = btn('Continue', { kind: 'primary', size: 'lg', onclick: go });
+      next.append(icon('arrow-right', { size: 18 }));
+      input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && input.value.trim()) go(); });
+      right.append(h('h1', 'Find your Jellyfin server'), h('p.onb-help', 'Type the address of the computer that runs Jellyfin. The usual port, 8096, is added for you.'),
+        field, status, h('div.onb-actions', btn('Use Plex instead', { kind: 'ghost', onclick: () => this.useBackend('plex') }), next));
+      input.focus();
+    }
+
+    async jfSignIn(right) {
+      const found = this.jfFound;
+      const wait = this.linkToken = Symbol();
+      const mine = () => this.linkToken === wait;
+      const status = h('p.muted', 'One moment…');
+      const body = h('div');
+      right.append(h('h1', `Sign in to ${found.serverName}`), body, status);
+      const back = () => btn('Back', { kind: 'ghost', onclick: () => this.jfOnboarding(1) });
+      const done = async () => {
+        await this.saveToken('jellyfin', this.plex.token);
+        this.saveSettings({ jellyfin: this.plex.saved });
+        await this.jfConnect();
+        this.jfOnboarding(3);
+      };
+      const withPassword = () => {
+        this.linkToken = null;
+        const name = this.jfField({ placeholder: 'User name' }), pass = this.jfField({ type: 'password', placeholder: 'Password' });
+        const go = async () => {
+          ok.disabled = true;
+          status.textContent = 'Signing in…';
+          try { await this.plex.signInWithPassword(found, name.firstChild.value.trim(), pass.firstChild.value); return await done(); }
+          catch (e) { status.textContent = e.status === 401 ? 'Wrong user name or password.' : 'Sign-in failed: ' + e.message; }
+          ok.disabled = false;
+        };
+        const ok = btn('Sign in', { kind: 'primary', size: 'lg', onclick: go });
+        pass.firstChild.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+        status.textContent = '';
+        body.replaceChildren(h('p.onb-help', 'Your password goes only to your Jellyfin server. The app does not save it.'), name, pass, h('div.onb-actions', back(), ok));
+        name.firstChild.focus();
+      };
+      const quick = await this.plex.quickConnectOn(found.url);
+      if (!mine()) return;
+      if (!quick) return withPassword();
+      try {
+        const q = await this.plex.quickConnect(found.url);
+        if (!mine()) return;
+        const other = btn('Use a password', { onclick: withPassword });
+        body.replaceChildren(h('p.onb-help', 'Open Jellyfin on your phone or computer. Click your user icon, then Quick Connect, and type this code.'),
+          h('div.link-code', String(q.Code).split('').join(' ')), h('div.onb-actions', back(), other));
+        other.focus();
+        status.textContent = 'Waiting for you to enter the code…';
+        const until = Date.now() + 9 * 60 * 1000;
+        while (Date.now() < until && mine()) {
+          await new Promise(r => setTimeout(r, 2000));
+          if (!mine()) return;
+          let ok = false;
+          // An expired code gives 404. A short network fault is no reason to stop.
+          try { ok = await this.plex.quickConnectDone(found.url, q.Secret); } catch (e) { if (e.status === 404) break; }
+          if (!ok || !mine()) continue;
+          this.linkToken = null;
+          await this.plex.signInWithSecret(found, q.Secret);
+          return await done();
+        }
+        if (!mine()) return;
+        status.textContent = 'The code expired.';
+        other.replaceWith(btn('Get a new code', { kind: 'primary', onclick: () => this.jfOnboarding(2) }));
+      } catch (e) {
+        status.textContent = 'Sign-in failed: ' + e.message;
+      }
+    }
+
+    async startJellyfin() {
+      if (!this.plex.saved || !this.plex.token) return this.jfOnboarding(1);
+      this.bare(h('div.center', h('div.spinner'), h('p.muted', 'Connecting…')));
+      try { await this.jfConnect(); }
+      catch (e) {
+        if (e.status === 401) {
+          // The sign-in was removed on the server.
+          await this.saveToken('jellyfin', null);
+          this.plex.token = null;
+          return this.jfOnboarding(1);
+        }
+        return this.showMessage(`Cannot reach ${this.plex.saved.serverName}`, 'Check that the server is on and that this device may reach it.', () => this.start(), 'plex');
+      }
+      this.enterApp();
+    }
+
+    async jfConnect() {
+      await this.plex.connect();
+      this.user = await this.plex.user();
+      this.sections = await this.plex.sections();
+      this.homeUsers = [];
+      // Jellyfin itself applies the limits of its users.
+      this.profile = { id: this.user.id, title: this.user.username, admin: true };
+    }
+
     onbLibraries(right) {
       right.append(h('h1', 'Pick libraries'), h('p.onb-help', `Libraries on ${this.plex.server.name}. Hidden libraries do not show in the app. You can change this later in Settings.`));
       const card = h('div.s-card', h('div.s-checks', this.sections.map(sec => S.checkEl(!this.settings.hiddenLibraries.includes(sec.key), sec.title, (on) => {
@@ -248,7 +435,7 @@
       }))));
       const cont = btn('Continue', { kind: 'primary', size: 'lg', onclick: () => (this.homeUsers.length > 1 ? this.onboarding(4) : this.enterApp()) });
       cont.append(icon('arrow-right', { size: 18 }));
-      right.append(card, h('div.onb-actions', btn('Back', { kind: 'ghost', onclick: () => this.onboarding(2) }), cont));
+      right.append(card, h('div.onb-actions', this.isJellyfin ? h('span') : btn('Back', { kind: 'ghost', onclick: () => this.onboarding(2) }), cont));
     }
 
     onbProfiles(right) {
@@ -345,7 +532,7 @@
     }
     inWatchlist(item) { return !!(item?.guid && this.watchGuids?.has(item.guid)); }
     async toggleWatchlist(item) {
-      if (!item.guid || !item.guid.startsWith('plex://')) return toast('This title cannot be added to the watchlist.');
+      if (!this.plex.canWatchlist(item)) return toast('This title cannot be added to the watchlist.');
       try {
         if (this.inWatchlist(item)) {
           await this.plex.removeFromWatchlist(item.guid);
@@ -359,10 +546,12 @@
         this.watchlist = null;
       } catch (e) { toast('Watchlist failed: ' + e.message); }
     }
-    isPinned(item) { return (this.settings.pinned || []).some(p => p.key === String(item.ratingKey)); }
+    // Pins of Plex and Jellyfin are kept apart: `srv` is set on the Jellyfin ones.
+    pins() { return (this.settings.pinned || []).filter(p => (p.srv === 'jellyfin') === this.isJellyfin); }
+    isPinned(item) { return this.pins().some(p => p.key === String(item.ratingKey)); }
     togglePin(item) {
       const list = (this.settings.pinned || []).filter(p => p.key !== String(item.ratingKey));
-      if (list.length === (this.settings.pinned || []).length) list.push({ key: String(item.ratingKey), title: item.title, type: item.type });
+      if (list.length === (this.settings.pinned || []).length) list.push({ key: String(item.ratingKey), title: item.title, type: item.type, ...(this.isJellyfin ? { srv: 'jellyfin' } : {}) });
       this.saveSettings({ pinned: list });
       toast(this.isPinned(item) ? 'Pinned to the sidebar' : 'Unpinned');
       this.buildRail();
@@ -389,7 +578,7 @@
         item('bookmark', 'Watchlist', 'watchlist', () => this.go('watchlist', {}, { root: true })),
         this.multiviewAllowed ? item('layout-grid', 'Multi-view', 'multiview', () => this.multiview.open()) : null
       ];
-      const pins = (this.settings.pinned || []).map(p => item('pin', p.title, 'pin:' + p.key, () => this.open({ ratingKey: p.key, type: p.type })));
+      const pins = this.pins().map(p => item('pin', p.title, 'pin:' + p.key, () => this.open({ ratingKey: p.key, type: p.type })));
       const name = this.profile?.title || this.user?.username || '?';
       this.rail.replaceChildren(...[
         h('div.rail-logo', { title: 'Home', onclick: () => this.go('home', {}, { root: true }) }, h('img', { src: 'assets/logo-mark.svg', alt: 'Buffer Zone' })),

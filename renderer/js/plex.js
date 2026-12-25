@@ -12,6 +12,7 @@
 
   class Plex {
     constructor(clientId) {
+      this.kind = 'plex';
       this.clientId = clientId;
       this.token = null;          // plex.tv account token
       this.server = null;         // { name, id, base, token, local, relay }
@@ -140,6 +141,16 @@
         url: path, 'X-Plex-Token': this.server.token
       });
     }
+
+    // ---------- what the player asks from every kind of server (see jellyfin.js) ----------
+    get canBoost() { return true; }           // the converter can make the sound louder
+    get absoluteHls() { return false; }       // a seek outside the buffer needs a new session
+    fileUrl(media, part) { return this.url(part.key, { 'X-Plex-Token': this.server.token }); }
+    ping(session) { return this.get('/video/:/transcode/universal/ping', { session }); }
+    stopConvert(session) {
+      return sofa.http({ url: this.url('/video/:/transcode/universal/stop', { session, 'X-Plex-Token': this.server.token }), headers: this.clientHeaders() });
+    }
+    canWatchlist(item) { return !!item.guid && item.guid.startsWith('plex://'); }
 
     // Libraries
     async sections() {

@@ -1,7 +1,7 @@
 {
   "name": "buffer-zone",
   "productName": "Buffer Zone",
-  "version": "0.2.19",
+  "version": "0.2.20",
   "description": "Clean desktop player for a friend's Plex server",
   "main": "main.js",
   "private": true,

@@ -17,6 +17,8 @@ function log(...args) {
 
 const defaultSettings = {
   clientId: null,
+  backend: null,               // plex | jellyfin; null = not chosen yet (an older sign-in means Plex)
+  jellyfin: null,              // { url, serverId, serverName, userId, userName }
   serverId: null,
   quality: 'direct',           // see QUALITY in renderer/js/player.js
   audioLang: 'eng',
@@ -114,11 +116,11 @@ ipcMain.handle('update:download', async (e) => {
 ipcMain.handle('update:install', () => { if (canSelfUpdate()) getUpdater().quitAndInstall(true, true); });
 
 // Generic HTTP proxy. Returns { ok, status, body } where body is parsed JSON when possible.
-ipcMain.handle('http', async (_e, { url, method = 'GET', headers = {}, timeout = 15000 }) => {
+ipcMain.handle('http', async (_e, { url, method = 'GET', headers = {}, timeout = 15000, body: data }) => {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeout);
   try {
-    const res = await fetch(url, { method, headers, signal: ctrl.signal });
+    const res = await fetch(url, { method, headers, body: data, signal: ctrl.signal });
     const text = await res.text();
     let body = text;
     try { body = JSON.parse(text); } catch {}
@@ -133,7 +135,7 @@ ipcMain.handle('http', async (_e, { url, method = 'GET', headers = {}, timeout =
 });
 
 function redact(url) {
-  return String(url).replace(/(X-Plex-Token=)[^&]+/gi, '$1***');
+  return String(url).replace(/((?:X-Plex-Token|ApiKey|secret)=)[^&]+/gi, '$1***');
 }
 
 // Local sound conversion (E-AC3): a bundled FFmpeg, see local-audio.js.

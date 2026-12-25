@@ -19,7 +19,7 @@ const streams = new Map();   // id -> { proc, res, bytes, idle }
 const IDLE_MS = 30000;       // a stream that nobody requests in this time is stopped
 const MAX_WARNINGS = 20;     // FFmpeg warning lines logged per stream
 
-const redact = (s) => String(s).replace(/(X-Plex-Token=)[^&\s"]+/gi, '$1***');
+const redact = (s) => String(s).replace(/((?:X-Plex-Token|ApiKey)=)[^&\s"]+/gi, '$1***');
 
 function init(opts) {
   binary = opts.ffmpeg;

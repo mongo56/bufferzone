@@ -1,4 +1,4 @@
-// Video player: direct play or HLS from the Plex transcoder, track selection,
+// Video player: direct play or HLS from the server's converter (Plex or Jellyfin), track selection,
 // styled subtitles, skip intro/credits, auto-play next episode, watch tracking.
 (function () {
   const { h, fmtTime, fmtDuration, epCode, toast, pill, Subtitles, icon, PlayerStats } = window.Sofa;
@@ -43,6 +43,9 @@
   // Sound that the desktop app converts itself (local-audio.js), so the server sends only the original file.
   const LOCAL_AUDIO = ['eac3'];
 
+  // Text subtitles that this app draws itself: a file next to the video, or one that the server takes out of the video (Jellyfin).
+  const textFile = (s) => (s && Subtitles.isTextSub(s) && (s.key || s.extractKey)) || null;
+
   function canDecodeVideo(stream) {
     const c = String(stream?.codec || '').toLowerCase();
     if (/10/.test(String(stream?.profile || '')) && c === 'h264') return false; // Hi10P
@@ -80,7 +83,8 @@
       this.build();
     }
 
-    get plex() { return this.app.plex; }
+    get plex() { return this.app.plex; }   // the server's client: Plex or Jellyfin, same methods
+    get tvBoost() { return sofa.tv && !this.tile && this.plex.canBoost ? (this.settings.audioBoost || 100) : 100; }
     get settings() { return this.app.settings; }
     get quality() { return this.qualityOverride || this.settings.quality; }
 
@@ -337,13 +341,13 @@
       const container = String(this.media.container || '').toLowerCase();
       const def = this.audioStreams.find(a => a.default) || this.audioStreams[0];
       const audio = this.audio;
-      if (sofa.tv && (this.settings.audioBoost || 100) > 100) return 'volume boost';
+      if (this.tvBoost > 100) return 'volume boost';
       if (!DIRECT_CONTAINERS.includes(container)) return 'container ' + container;
       if (!canDecodeVideo(this.videoStream)) return 'video codec ' + this.videoStream?.codec;
       if (audio && def && audio.id !== def.id && !this.canNativeAudio()) return 'non-default audio track';
       if (audio && !DIRECT_AUDIO.includes(String(audio.codec).toLowerCase())) return 'audio codec ' + audio.codec;
       const sub = this.sub;
-      if (sub && !(sub.key && Subtitles.isTextSub(sub)) && !this.canNativeSub(sub)) return 'embedded or image subtitles';
+      if (sub && !textFile(sub) && !this.canNativeSub(sub)) return 'embedded or image subtitles';
       return true;
     }
 
@@ -351,12 +355,12 @@
     // the sound one that Chromium cannot decode, and the subtitles none or an external text file.
     canLocalAudio() {
       if (!sofa.localAudio || this.tile) return false;
-      if (sofa.tv && (this.settings.audioBoost || 100) > 100) return false;
+      if (this.tvBoost > 100) return false;
       if (!canDecodeVideo(this.videoStream)) return false;
       const audio = this.audio;
       if (!audio || !LOCAL_AUDIO.includes(String(audio.codec).toLowerCase())) return false;
       const sub = this.sub;
-      return !sub || !!(sub.key && Subtitles.isTextSub(sub));
+      return !sub || !!textFile(sub);
     }
 
     // LG's player switches the sound track of a file that plays directly (a TV, not a Multi-view tile, and it worked before).
@@ -375,6 +379,7 @@
       this.destroyStream();
       this.overlay.clear();
 
+      this.subMode = 'none';
       this.chooseVersion();
       // Tell the server which tracks we want; the transcoder uses this selection.
       try {
@@ -389,9 +394,10 @@
 
       if (direct === true) {
         this.mode = 'direct';
-        this.offset = 0;
-        this.video.src = this.plex.url(this.part.key, { 'X-Plex-Token': this.plex.server.token });
-        this.video.addEventListener('loadedmetadata', () => { if (startAt) this.video.currentTime = startAt; }, { once: true });
+        // Until the video is at its start position, time() gives that position, so an early report does not reset it.
+        this.offset = startAt || 0;
+        this.video.src = this.plex.fileUrl(this.media, this.part);
+        this.video.addEventListener('loadedmetadata', () => { if (startAt) this.video.currentTime = startAt; this.offset = 0; }, { once: true });
         if (this.canNativeSub(sub)) this.video.addEventListener('loadedmetadata', () => this.setNativeSub(sub), { once: true });
         const def = this.audioStreams.find(a => a.default) || this.audioStreams[0];
         const audio = this.audio;
@@ -414,14 +420,14 @@
       } else {
         this.mode = 'hls';
         let subMode = 'none';
-        if (sub && !(sub.key && Subtitles.isTextSub(sub))) subMode = Subtitles.isTextSub(sub) && !this.burnSubs ? 'auto' : 'burn';
+        if (sub && !(textFile(sub) && !this.burnSubs)) subMode = Subtitles.isTextSub(sub) && !this.burnSubs ? 'auto' : 'burn';
         this.subMode = subMode;
         await this.startHls(startAt, subMode);
         if (this.stopped) return;
         sofa.log('hls', { reason: direct, quality: q, subMode });
       }
 
-      if (sub && sub.key && Subtitles.isTextSub(sub)) this.loadExternalSub(sub);
+      if (textFile(sub) && this.subMode !== 'burn' && !(this.mode === 'direct' && this.canNativeSub(sub))) this.loadExternalSub(sub);
       this.statusEl.replaceChildren(this.mode === 'direct' ? pill('Direct Play', 'ok') : this.mode === 'local' ? pill('Direct Play · sound converted here', 'ok') : pill('Converted'));
       // Multi-view tiles stay unmuted at volume 0: Chromium pauses muted media in a hidden window.
       this.video.volume = this.tile ? (this.tileVolume ?? 0) : (this.settings.volume ?? 1);
@@ -434,7 +440,7 @@
 
     hlsParams(offset, subMode) {
       const q = QUALITY.find(x => x.id === this.quality) || QUALITY[1];
-      const boost = sofa.tv && !this.tile ? (this.settings.audioBoost || 100) : 100;
+      const boost = this.tvBoost;
       const p = {
         hasMDE: 1,
         path: `/library/metadata/${this.meta.ratingKey}`,
@@ -456,6 +462,13 @@
     async startHls(offset, subMode) {
       this.transcodeSession = uuid();
       this.offset = Math.floor(offset);
+      if (this.plex.startConvert) {
+        // No progress reports until the server gave this stream its session id.
+        this.converting = true;
+        let url;
+        try { url = await this.convertUrl(subMode); } finally { this.converting = false; }
+        return this.attachHls(url, subMode);
+      }
       const params = this.hlsParams(this.offset, subMode);
 
       let decision = null;
@@ -481,13 +494,31 @@
         return this.startHls(offset, 'burn');
       }
 
-      const url = this.plex.url('/video/:/transcode/universal/start.m3u8', params);
+      this.attachHls(this.plex.url('/video/:/transcode/universal/start.m3u8', params), subMode);
+      if (subMode === 'auto') this.loadSidecarSub(params);
+    }
+
+    // Jellyfin: one request gives the address and the session of the converted stream.
+    // Null when the user left or changed something while the server answered.
+    async convertUrl(subMode) {
+      const mine = this.transcodeSession;
+      const q = QUALITY.find(x => x.id === this.quality) || QUALITY[1];
+      const r = await this.plex.startConvert({
+        meta: this.meta, media: this.media, audioId: this.audioId, subId: subMode === 'burn' ? this.subId : null,
+        offset: this.offset, bitrate: q.bitrate, res: q.res
+      });
+      if (this.stopped || !this.meta || this.transcodeSession !== mine) return null;
+      this.transcodeSession = r.session;
+      return r.url;
+    }
+
+    attachHls(url, subMode) {
+      if (!url) return;
       // webOS: the TV's own player loads HLS outside the browser, so the server's CORS rules do not apply.
       if (sofa.nativeHls && this.video.canPlayType('application/vnd.apple.mpegurl')) {
         this.nativeHls = true;
         this.video.src = url;
         this.video.addEventListener('loadedmetadata', () => { if (this.offset) this.video.currentTime = this.offset; }, { once: true });
-        if (subMode === 'auto') this.loadSidecarSub(params);
         return;
       }
       if (!window.Hls || !Hls.isSupported()) throw new Error('HLS playback is not available.');
@@ -504,8 +535,6 @@
       hls.on(Hls.Events.CUES_PARSED, (_e, d) => this.addLiveCues(d.cues));
       hls.loadSource(url);
       hls.attachMedia(this.video);
-
-      if (subMode === 'auto') this.loadSidecarSub(params);
     }
 
     // Direct Play with the sound converted here: the main process reads the original file from the server,
@@ -513,7 +542,7 @@
     async startLocal(t) {
       this.offset = Math.floor(t);
       const r = await sofa.localStart({
-        url: this.plex.url(this.part.key, { 'X-Plex-Token': this.plex.server.token }),
+        url: this.plex.fileUrl(this.media, this.part),
         offset: this.offset,
         audioIndex: this.audio?.index,
         channels: this.audio?.channels
@@ -553,16 +582,24 @@
     }
 
     async loadExternalSub(sub) {
+      const id = this.playbackId, version = this.versionIndex;
+      const mine = () => this.meta && this.playbackId === id && this.versionIndex === version && this.subId === sub.id;
+      // The server reads the whole video file the first time it takes a subtitle out of it.
+      const slow = !sub.key && setTimeout(() => { if (mine()) toast('The server is reading the subtitles from the file. They appear in a moment.', 6000); }, 3000);
       try {
-        const text = await this.plex.getText(sub.key, { encoding: 'utf-8' });
+        const text = await this.plex.getText(textFile(sub), { encoding: 'utf-8' });
+        if (!mine()) return;
         const cues = Subtitles.parse(text);
         this.overlay.setCues(cues);
         sofa.log('external subs', { codec: sub.codec, cues: cues.length });
         if (!cues.length) toast('Could not read this subtitle file.');
       } catch (e) {
-        toast('Could not load subtitles.');
         sofa.log('external subs failed', String(e));
-      }
+        if (!mine()) return;
+        // No file from the server: draw them into the picture instead.
+        if (!sub.key && !this.burnSubs) { this.burnSubs = true; this.forceHls = true; return this.load(this.time()); }
+        toast('Could not load subtitles.');
+      } finally { clearTimeout(slow); }
     }
 
     onHlsError(data) {
@@ -615,7 +652,7 @@
         }
       }
       if (data.response?.code === 400 || data.response?.code === 403) {
-        this.fail(new Error('The server refused the stream. Your friend may not allow conversion (transcoding) for shared users. Try "Direct Play" in Quality.'));
+        this.fail(new Error('The server refused the stream. Its owner may not allow conversion (transcoding) for your user. Try "Direct Play" in Quality.'));
       } else {
         this.fail(new Error(`Stream error: ${data.details}`));
       }
@@ -747,7 +784,7 @@
 
     stopTranscode() {
       if (!this.transcodeSession || !this.plex.server) return;
-      sofa.http({ url: this.plex.url('/video/:/transcode/universal/stop', { session: this.transcodeSession, 'X-Plex-Token': this.plex.server.token }), headers: this.plex.clientHeaders() });
+      this.plex.stopConvert(this.transcodeSession);
     }
 
     stopInternal() {
@@ -789,8 +826,8 @@
     }
 
     // ---------- time & seeking ----------
-    // Media time is absolute in all modes; before an HLS or local stream starts, report its start offset.
-    time() { return this.video.currentTime || (this.mode === 'hls' || this.mode === 'local' ? this.offset : 0); }
+    // Media time is absolute in all modes; before a stream is at its start position, report that position.
+    time() { return this.video.currentTime || this.offset || 0; }
 
     posFromEvent(e) {
       const r = this.seek.getBoundingClientRect();
@@ -847,7 +884,9 @@
     seekTo(t, { restart = false, play = false } = {}) {
       t = Math.max(0, Math.min(this.duration - 1, t));
       const jump = () => { this.video.currentTime = t; if (play) this.video.play().catch(() => {}); };
-      if (this.mode === 'direct') return jump();
+      if (this.mode === 'direct') { this.offset = 0; return jump(); }
+      // Jellyfin's converted stream lists the whole file: the server converts from any spot that the player asks for.
+      if (this.mode === 'hls' && this.plex.absoluteHls && !restart && this.video.readyState > 0) { this.offset = 0; this.stats.expectWait(); return jump(); }
       const b = this.video.buffered;
       // A local stream has no byte ranges, so Chromium seeks only to its start: each seek starts a new converter.
       for (let i = 0; !restart && this.mode !== 'local' && i < b.length; i++) {
@@ -875,7 +914,7 @@
       this.timer = setInterval(() => {
         this.report(this.video.paused ? 'paused' : 'playing');
         if (this.mode === 'hls' && this.transcodeSession && ++tick % 3 === 0) {
-          this.plex.get('/video/:/transcode/universal/ping', { session: this.transcodeSession })
+          this.plex.ping(this.transcodeSession)
             .then(() => this.stats.ping(200), (e) => this.stats.ping(e?.status || 0));
         }
       }, 10000);
@@ -884,9 +923,11 @@
     // Resolves with the server's stop when the answer has one (then the stop screen shows), else null.
     report(state, { timeout, from = 'timeline' } = {}) {
       if (!this.meta || !this.plex.server) return;
+      if (this.converting && state !== 'stopped') return Promise.resolve(null);
       const t = this.time();
       const id = this.playbackId;
-      const req = this.plex.timeline({ ratingKey: this.meta.ratingKey, state, time: t * 1000, duration: this.duration * 1000, sessionId: this.playbackId, timeout });
+      const req = this.plex.timeline({ ratingKey: this.meta.ratingKey, state, time: t * 1000, duration: this.duration * 1000, sessionId: this.playbackId, timeout,
+        media: this.media?.id, mode: this.mode, audioId: this.audioId, subId: this.subId, convertSession: this.mode === 'hls' ? this.transcodeSession : null });
       if (!this.scrobbled && this.duration && t / this.duration > 0.9) {
         this.scrobbled = true;
         this.plex.scrobble(this.meta.ratingKey).catch(() => {});
@@ -913,7 +954,7 @@
     // A box with a preview picture, the time and the chapter name; it follows a time on its parent's width.
     previewBox() {
       const img = h('img', { alt: '', decoding: 'async' });
-      const box = h('div.seek-hover', img, h('span.pv-text'));
+      const box = h('div.seek-hover', img, h('div.pv-sheet'), h('span.pv-text'));
       // Only preview thumbnails count here; a chapter picture says nothing about them.
       const isIndex = () => /\/indexes\/sd\//.test(img.getAttribute('src') || '');
       img.addEventListener('load', () => { if (isIndex()) this.previewState = 'ok'; });
@@ -928,9 +969,19 @@
 
     // Plex's preview pictures ("video preview thumbnails"), one every few seconds of the file; null when there are none.
     previewUrl(t) {
-      if (this.previewState === 'none' || !this.part?.id || !this.plex.server) return null;
+      if (this.previewState === 'none' || this.plex.kind !== 'plex' || !this.part?.id || !this.plex.server) return null;
       const ms = Math.max(0, Math.floor(t / 10) * 10) * 1000;
       return this.plex.url(`/library/parts/${this.part.id}/indexes/sd/${ms}`, { 'X-Plex-Token': this.plex.server.token });
+    }
+
+    // Jellyfin's previews are sheets with many small pictures; this shows one of them in `el`.
+    previewSheet(t) { return this.plex.preview ? this.plex.preview(this.meta, this.media, t) : null; }
+    drawSheet(el, s, width) {
+      const w = width, ht = Math.round(width * s.ratio);
+      const bg = `url("${s.url}")`;
+      if (el.dataset.url !== s.url) { el.dataset.url = s.url; el.style.backgroundImage = bg; }
+      Object.assign(el.style, { width: w + 'px', height: ht + 'px', backgroundSize: `${w * s.cols}px ${ht * s.rows}px`, backgroundPosition: `${-s.x * w}px ${-s.y * ht}px` });
+      return el;
     }
 
     showPreview(box, t) {
@@ -938,10 +989,13 @@
       const d = this.duration || 1;
       const ch = this.chapterAt(t);
       // Without preview thumbnails on the server, the picture of the chapter (when it has one) stands in.
-      const url = this.previewUrl(t) || (ch?.thumb ? this.plex.image(ch.thumb, 320, 180) : null);
+      const sheet = this.previewSheet(t);
+      const url = sheet ? null : this.previewUrl(t) || (ch?.thumb ? this.plex.image(ch.thumb, 320, 180) : null);
       const img = box.firstChild;
       if (url && img.getAttribute('src') !== url) img.src = url;
-      box.classList.toggle('pic', !!url);
+      if (sheet) this.drawSheet(img.nextSibling, sheet, 240);
+      box.classList.toggle('sheet', !!sheet);
+      box.classList.toggle('pic', !!url || !!sheet);
       box.lastChild.replaceChildren(h('b', fmtTime(t)), ch ? h('small', ch.title) : '');
       // Keep the box inside its bar at both ends.
       const w = box.parentElement.clientWidth, half = box.offsetWidth / 2;
@@ -1112,7 +1166,7 @@
           [x.forced ? 'forced' : '', x.title, String(x.codec || '').toUpperCase(), Subtitles.isTextSub(x) ? '' : 'converted'].filter(Boolean).join(' · '),
           () => this.changeSub(x))));
         const boost = this.settings.audioBoost || 100;
-        const boostRow = h('div.boost-row', h('div.eyebrow', 'Volume boost'),
+        const boostRow = sofa.tv && !this.plex.canBoost ? null : h('div.boost-row', h('div.eyebrow', 'Volume boost'),
           h('div.tabs.sm', [100, 150, 200, 300].map(v => h('button.tab' + (v === boost ? '.active' : ''), {
             onclick: (ev) => { ev.stopPropagation(); this.setBoost(v); this.pop.dataset.kind = ''; this.togglePop('tracks', ev); }
           }, `${v}%`))));
@@ -1132,9 +1186,10 @@
         const cur = this.chapterAt(this.time());
         body = h('div.eps-panel', h('div.eyebrow', 'Chapters'),
           this.chapters.map(c => {
-            const pic = c.thumb ? this.plex.image(c.thumb, 192, 108) : this.previewUrl(c.start);
+            const sheet = c.thumb ? null : this.previewSheet(c.start);
+            const pic = c.thumb ? this.plex.image(c.thumb, 192, 108) : sheet ? null : this.previewUrl(c.start);
             return h('button.e-item' + (c === cur ? '.active' : ''), { onclick: () => { this.closePop(); this.seekTo(c.start); } },
-              h('div.art', pic ? h('img', { src: pic, loading: 'lazy', alt: '' }) : null),
+              h('div.art', sheet ? this.drawSheet(h('div.pv-sheet'), sheet, 96) : pic ? h('img', { src: pic, loading: 'lazy', alt: '' }) : null),
               h('span', h('b', c.title), h('small', fmtTime(c.start))));
           }));
       } else {
@@ -1234,7 +1289,7 @@
         return;
       }
       // External text subtitles switch without reloading the video.
-      const simple = (s) => !s || (s.key && Subtitles.isTextSub(s));
+      const simple = (s) => !s || (textFile(s) && !(this.mode === 'direct' && this.canNativeSub(s)));
       if (simple(prev) && simple(x) && (this.mode === 'direct' || this.subMode === 'none')) {
         this.overlay.clear();
         if (x) this.loadExternalSub(x);
@@ -1261,7 +1316,7 @@
       const state = `${this.video.paused}|${this.video.muted || this.video.volume === 0}|${this.mode}|${this.quality}|${this.settings.audioBoost}`;
       if (state !== this.uiState) {
         this.uiState = state;
-        const boost = this.settings.audioBoost || 100;
+        const boost = sofa.tv ? this.tvBoost : this.settings.audioBoost || 100;
         this.boostEl.textContent = boost > 100 ? `${boost}%` : '';
         this.boostEl.style.display = boost > 100 ? '' : 'none';
         this.playBtn.replaceChildren(icon(this.video.paused ? 'play' : 'pause', { size: 20 }));
@@ -1345,5 +1400,5 @@
   }
 
   window.Sofa.Player = Player;
-  window.Sofa.QUALITY = QUALITY;
+  Object.assign(window.Sofa, { QUALITY, DIRECT_AUDIO, canDecodeVideo });
 })();

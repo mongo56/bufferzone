@@ -73,7 +73,7 @@
 
   // ---------- HTTP ----------
   // Plex accepts its X-Plex-* values as query parameters. Sending them that way keeps requests "simple",
-  // so the TV browser needs no CORS preflight for GET and POST.
+  // so the TV browser needs no CORS preflight for GET and POST. Other headers (Jellyfin) go out as they are.
   function toQuery(url, headers) {
     const extra = Object.keys(headers).filter(k => /^X-Plex-/i.test(k) && headers[k] != null && url.indexOf(k + '=') < 0)
       .map(k => encodeURIComponent(k) + '=' + encodeURIComponent(headers[k]));
@@ -100,7 +100,7 @@
     return viaLuna(req);
   }
 
-  function viaLuna({ url, method = 'GET', headers = {}, timeout = 15000 }) {
+  function viaLuna({ url, method = 'GET', headers = {}, timeout = 15000, body }) {
     return new Promise((resolve) => {
       const bridge = new window.PalmServiceBridge();
       bridges.add(bridge);   // keep a reference until the answer arrives
@@ -115,7 +115,7 @@
         try { body = JSON.parse(m.body); } catch (e) {}
         finish({ ok: !!m.ok, status: m.status, body });
       };
-      bridge.call(SERVICE, JSON.stringify({ url, method, headers, timeout }));
+      bridge.call(SERVICE, JSON.stringify({ url, method, headers, timeout, body }));
     });
   }
 
@@ -135,17 +135,19 @@
     });
   }
 
-  async function viaFetch({ url, method = 'GET', headers = {}, timeout = 15000 }) {
+  async function viaFetch({ url, method = 'GET', headers = {}, timeout = 15000, body: data }) {
     const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timer = ctrl ? setTimeout(() => ctrl.abort(), timeout) : null;
+    const plain = { Accept: 'application/json' };
+    for (const k of Object.keys(headers)) if (!/^X-Plex-/i.test(k)) plain[k] = headers[k];
     try {
-      const res = await fetch(toQuery(url, headers), { method, headers: { Accept: headers.Accept || 'application/json' }, signal: ctrl ? ctrl.signal : undefined });
+      const res = await fetch(toQuery(url, headers), { method, headers: plain, body: data, signal: ctrl ? ctrl.signal : undefined });
       const text = await res.text();
       let body = text;
       try { body = JSON.parse(text); } catch (e) {}
       return { ok: res.ok, status: res.status, body };
     } catch (err) {
-      console.warn('http error', method, String(url).replace(/(X-Plex-Token=)[^&]+/gi, '$1***'), String(err));
+      console.warn('http error', method, String(url).replace(/((?:X-Plex-Token|ApiKey|secret)=)[^&]+/gi, '$1***'), String(err));
       return { ok: false, status: 0, body: String(err) };
     } finally {
       if (timer) clearTimeout(timer);

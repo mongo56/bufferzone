@@ -50,6 +50,8 @@ If your TV is already rooted, install the `.ipk` with webOS Dev Manager (step 2 
 2. The app shows a 4-character code. On your phone or computer, go to **plex.tv/link**, sign in to Plex and type the code.
 3. Choose the server, the libraries and your profile.
 
+With a Jellyfin server: select **Jellyfin**, type the address of the server, then type the code from the TV in Jellyfin (user menu → **Quick Connect**).
+
 Remote control:
 - The **arrows** move, **OK** selects and **Back** goes back.
 - The Magic Remote pointer also works.

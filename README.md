@@ -1,8 +1,8 @@
 # Buffer Zone
 
-A clean player for a friend's Plex server: Windows, Mac, Android TV and LG webOS TVs.
+A clean player for a Plex server (your own or a friend's) or a Jellyfin server: Windows, Mac, Android TV and LG webOS TVs. Android TV supports Plex only for now.
 
-*Not affiliated with or endorsed by Plex Inc.*
+*Not affiliated with or endorsed by Plex Inc. or the Jellyfin project.*
 
 ## Download
 
@@ -32,6 +32,21 @@ For a new version, download the new dmg and drag the app to Applications again (
 Double-click `Start Buffer Zone.bat`, or run `npm start` in this folder.
 
 First start: click **Sign in with Plex**. Your browser opens plex.tv. Sign in there. The app gets a token and never sees your password.
+
+## Jellyfin
+
+Choose **Jellyfin** on the first screen, or later in Settings → Account → **Use Jellyfin**. The sign-in to the other kind of server stays, so you can change back at any time.
+
+1. Type the address of the server, for example `192.168.1.10`. Port 8096 is added for you.
+2. The app shows a code. In Jellyfin on a phone or computer, open your user menu → **Quick Connect** and type it. You can also sign in with a password.
+
+Needs Jellyfin 10.10 or newer; written against version 12. Differences from Plex:
+
+- The watchlist shows your Jellyfin favourites, so it holds only titles that are on the server.
+- Text subtitles inside a video file are drawn by the app (or the LG player). The server takes them out of the file, which can take a while the first time.
+- Skip intro needs a Jellyfin plugin that makes media segments. Seek bar previews need trickplay images on the server.
+- Profiles and parental controls are the users of the Jellyfin server; the app has no profile switch for them.
+- No volume boost on an LG TV.
 
 ## Features
 

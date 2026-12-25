@@ -83,7 +83,7 @@
     if (g.movie.length) tabs.push({ id: 'movie', label: 'Movies', secs: g.movie });
     if (g.show.length) tabs.push({ id: 'show', label: 'Series', secs: g.show });
     if (g.kids.length) tabs.push({ id: 'kids', label: 'Kids', secs: g.kids });
-    for (const s of secs) if (!/^(movies|tv shows)\b/i.test(s.title) && !g.kids.includes(s)) tabs.push({ id: 's' + s.key, label: s.title, secs: [s] });
+    for (const s of secs) if (!/^(movies|(tv )?shows)\b/i.test(s.title) && !g.kids.includes(s)) tabs.push({ id: 's' + s.key, label: s.title, secs: [s] });
     const tab = tabs.find(t => t.id === this.settings.homeTab) || tabs[0];
     const keys = new Set(tab.secs.map(s => String(s.key)));
     const inTab = (i) => tab.id === 'all' || keys.has(String(i.librarySectionID));

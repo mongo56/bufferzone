@@ -34,7 +34,8 @@
     const page = args.page || 'playback';
     const s = this.settings;
     const set = (patch) => this.saveSettings(patch);
-    const nav = h('div.subnav', PAGES.map(([k, l]) => h('button' + (k === page ? '.active' : ''), { onclick: () => this.go('settings', { page: k }, { replace: true }) }, l)));
+    // Profiles and parental controls are those of Plex Home; Jellyfin has its own users and limits on the server.
+    const nav = h('div.subnav', PAGES.filter(p => !this.isJellyfin || !['profiles', 'parental'].includes(p[0])).map(([k, l]) => h('button' + (k === page ? '.active' : ''), { onclick: () => this.go('settings', { page: k }, { replace: true }) }, l)));
     const body = h('div.s-page');
     view.append(h('div.page-head', h('h1', 'Settings')), h('div.settings', nav, body));
     const title = PAGES.find(p => p[0] === page)[1];
@@ -43,7 +44,7 @@
       body.append(h('h2', title), h('p.muted', 'Direct Play sends the original file. If the file cannot play, the app switches to a converted stream.'),
         card(
           row('Default quality', 'You can also change it in the player.', selectEl(QUALITY.map(q => [q.id, q.label]), s.quality, (v) => set({ quality: v }))),
-          row('Volume boost', 'Makes quiet titles louder. A limiter stops loud parts from distorting. Also in the player, under Audio.',
+          sofa.tv && !this.plex.canBoost ? null : row('Volume boost', 'Makes quiet titles louder. A limiter stops loud parts from distorting. Also in the player, under Audio.',
             selectEl([[100, 'Off (100%)'], [150, '150%'], [200, '200%'], [300, '300%']], s.audioBoost || 100, (v) => set({ audioBoost: Number(v) }))),
           row('Play the next episode automatically', null, switchEl(s.autoPlayNext, (v) => set({ autoPlayNext: v }))),
           row('Countdown before next episode', null, selectEl([[5, '5 seconds'], [10, '10 seconds'], [15, '15 seconds'], [30, '30 seconds']], s.nextCountdown, (v) => set({ nextCountdown: Number(v) }))),
@@ -155,7 +156,14 @@
       const signOut = async () => {
         const r = this.rules;
         if (r?.pinToLeave) return toast('Switch to the admin profile to sign out.');
-        await sofa.setToken(null);
+        if (this.isJellyfin) {
+          await this.plex.signOut();
+          await this.saveToken('jellyfin', null);
+          this.plex.token = null;
+          this.profile = null;
+          return this.onboarding(1);
+        }
+        await this.saveToken('plex', null);
         this.saveSettings({ serverId: null, profileId: null });
         this.plex.token = this.plex.accountToken = null;
         this.profile = null;
@@ -203,10 +211,12 @@
         card(
           row('Signed in as', this.user?.username || this.user?.email || '', btn('Sign out', { size: 'sm', icon: 'log-out', onclick: signOut })),
           row('Profile', this.profile?.title || '', this.homeUsers.length > 1 ? btn('Switch profile', { size: 'sm', onclick: () => this.showProfiles() }) : null),
-          row('Server', `${srv.name} · ${srv.relay ? 'Plex relay' : srv.local ? 'local network' : 'direct internet'}`, btn('Switch server', { size: 'sm', onclick: () => { this.onb = null; this.onboarding(2); } }))),
+          row('Server', `${srv.name} · ${srv.relay ? 'Plex relay' : srv.local ? 'local network' : 'direct internet'}`, this.isJellyfin ? null : btn('Switch server', { size: 'sm', onclick: () => { this.onb = null; this.onboarding(2); } })),
+          this.rules?.pinToLeave ? null : row('Kind of server', `Now: ${this.isJellyfin ? 'Jellyfin' : 'Plex'}. Your sign-in stays when you change.`,
+            btn(this.isJellyfin ? 'Use Plex' : 'Use Jellyfin', { size: 'sm', onclick: () => this.useBackend(this.isJellyfin ? 'plex' : 'jellyfin') }))),
         card(
           row('Version', `Buffer Zone for ${sofa.tv ? 'LG webOS' : 'Windows'}`, updateCtl),
-          row('About', 'Buffer Zone · MIT License. Not affiliated with or endorsed by Plex Inc. "Plex" is a trademark of Plex Inc.',
+          row('About', 'Buffer Zone · MIT License. Not affiliated with or endorsed by Plex Inc. or the Jellyfin project. "Plex" is a trademark of Plex Inc.',
             btn('Open-source licenses', { size: 'sm', onclick: () => sofa.openExternal('https://github.com/dkrb56/bufferzone/blob/main/THIRD_PARTY_NOTICES.txt') }))));
     }
   };
